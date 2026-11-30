@@ -51,17 +51,37 @@ export const LIMITS = {
 export const MAX_RESULT_CHARACTERS = 150_000;
 
 /**
- * Remedies for a discovery listing too large even with the attributes gone.
+ * Caps on `metrics_discover`'s string arguments, in Unicode code points: the
+ * unit JSON Schema's `maxLength` counts, so the advertised schema and the
+ * handler agree on what is too long. A UTF-16 count would refuse a 200-emoji
+ * `service` the schema had just accepted.
  *
- * WHY its own list: `metrics_discover` takes no arguments, so every line in
- * `SIZE_REMEDIES` names a field the caller cannot set — a `limit`, a window, a
- * `granularity`. Offering those turned an over-size listing into a dead end
- * dressed up as advice. Nothing the caller writes can shrink this result, so
- * the honest answer is what remains possible without it.
+ * The cursor cap leaves room for both filters at their caps, each character
+ * escaped at its longest, and a metric name of several thousand characters.
+ */
+export const DISCOVER_ARGUMENT_LIMITS = {
+  service: 256,
+  nameContains: 255,
+  cursor: 16_384,
+} as const;
+
+/**
+ * Remedies for a discovery answer that cannot be cut to fit: one overview row,
+ * or one metric with its description already dropped, is above
+ * {@link MAX_RESULT_CHARACTERS} on its own, or a page's cursor would be above
+ * the `cursor` cap in {@link DISCOVER_ARGUMENT_LIMITS}. Neither happens with
+ * real metric names; this is a guard, not a step.
+ *
+ * WHY its own list: every line in `SIZE_REMEDIES` names a field this tool does
+ * not have — a `limit`, a window, a `granularity`. Offering those turned an
+ * over-size listing into a dead end dressed up as advice. Its filters are the
+ * one thing a caller can change, and while paging they are also the only way
+ * past the entry that does not fit, which the caller is owed being told.
  */
 export const DISCOVERY_SIZE_REMEDIES = [
+  "Filter with `service`, `metricType` or `nameContains` to leave out the entry that does not fit. While paging, the metrics after it can be reached only that way: following the cursor stops at it.",
   "Query a metric by name with the `query` tool — discovery is not a prerequisite for it.",
-  "Ask an operator to reduce what this deployment ingests: this workspace holds more metrics than one response can carry.",
+  "Ask an operator to look at what this deployment ingests: a metric name, description or `service.name` this large is not expected.",
 ] as const;
 
 /**
@@ -115,9 +135,12 @@ export const RESOURCE_LIMIT_REMEDIES = [
 ] as const;
 
 /**
- * Remedies for a discovery listing stopped at a resource limit. Its own list
- * for the reason {@link DISCOVERY_SIZE_REMEDIES} is: the tool takes no
- * arguments, so there is no window or filter to offer.
+ * Remedies for a discovery listing stopped at a resource limit.
+ *
+ * WHY no filters here, though the tool has them: `metrics_discover` reads the
+ * whole listing on every call and filters it afterwards, in this package, so a
+ * filter makes the answer smaller but not the read. Suggesting one would send
+ * the caller round to the same failure. There is no window to narrow either.
  */
 export const DISCOVERY_RESOURCE_LIMIT_REMEDIES = [
   "Query a metric by name with the `query` tool — discovery is not a prerequisite for it.",

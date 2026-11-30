@@ -675,9 +675,13 @@ describe("runMetricsDiscoverTool", () => {
       () => ({ data: [] }),
       () => discovery
     );
-    const run = await runMetricsDiscoverTool({ readTelemetryDatasource: ds });
+    const run = await runMetricsDiscoverTool(
+      {},
+      { readTelemetryDatasource: ds }
+    );
     expect(run.outcome).toBe("ok");
     expect(run.rowCount).toBe(1);
+    expect(run.detail).toBe("full");
     expect(run.result.structuredContent).toEqual(discovery);
     expect(JSON.parse(run.result.content[0]?.text ?? "")).toEqual(discovery);
   });
@@ -731,7 +735,10 @@ describe("runMetricsDiscoverTool", () => {
         throw new Error("boom");
       }
     );
-    const run = await runMetricsDiscoverTool({ readTelemetryDatasource: ds });
+    const run = await runMetricsDiscoverTool(
+      {},
+      { readTelemetryDatasource: ds }
+    );
     expect(run.outcome).toBe("upstream_error");
   });
 
@@ -742,11 +749,15 @@ describe("runMetricsDiscoverTool", () => {
         throw clickHouseError("159", "TIMEOUT_EXCEEDED");
       }
     );
-    const run = await runMetricsDiscoverTool({ readTelemetryDatasource: ds });
+    const run = await runMetricsDiscoverTool(
+      {},
+      { readTelemetryDatasource: ds }
+    );
     expect(run.outcome).toBe("query_too_expensive");
-    // It takes no arguments, so nothing about windows or filters applies.
+    // It has no window, and its filters apply after the whole listing is
+    // read, so neither would get the caller past this.
     expect(JSON.stringify(payloadOf(run.result).remedies)).not.toMatch(
-      /time window|MetricName/
+      /time window|MetricName|`service`|`metricType`|`nameContains`/
     );
   });
 
@@ -785,17 +796,21 @@ describe("runMetricsDiscoverTool", () => {
       () => ({ data: [] }),
       () => result
     );
-    const run = await runMetricsDiscoverTool({ readTelemetryDatasource: ds });
+    const run = await runMetricsDiscoverTool(
+      {},
+      { readTelemetryDatasource: ds }
+    );
     return { run, payload: payloadOf(run.result) };
   };
 
-  // A caller cannot shrink this result — the tool takes no arguments — so
-  // refusing it left them unable to learn a metric name, which the `query`
-  // tool's description tells them to do first.
+  // Refusing an over-size listing left a caller with no metric name to query,
+  // which the `query` tool's description tells them to learn first. Dropping
+  // the values first keeps every name and key.
   it("drops attribute values rather than refusing an over-size listing", async () => {
     const { run, payload } = await discoverWith(listing(40, 20, 20));
     expect(run.outcome).toBe("ok");
     expect(run.rowCount).toBe(40);
+    expect(run.detail).toBe("attributeValues");
     expect(payload.omitted).toBe("attributeValues");
     const first = (payload.metrics as Record<string, unknown>[])[0];
     expect(first?.name).toBe("metric.number.0.with.a.reasonably.long.name");
@@ -809,6 +824,7 @@ describe("runMetricsDiscoverTool", () => {
   it("drops the attributes too when the keys alone do not fit", async () => {
     const { run, payload } = await discoverWith(listing(900, 30, 1));
     expect(run.outcome).toBe("ok");
+    expect(run.detail).toBe("attributes");
     expect(payload.omitted).toBe("attributes");
     const first = (payload.metrics as Record<string, unknown>[])[0];
     expect(first).toEqual({
@@ -826,18 +842,22 @@ describe("runMetricsDiscoverTool", () => {
     const full = listing(5, 3, 4);
     const { run, payload } = await discoverWith(full);
     expect(run.outcome).toBe("ok");
+    expect(run.detail).toBe("full");
     expect(payload).toEqual(full);
     expect(payload).not.toHaveProperty("omitted");
   });
 
-  it("refuses only when the names alone overrun, and names real remedies", async () => {
+  // This used to be `result_too_large`, which on a large workspace was the
+  // only answer a call could get. The overview's own tests are in
+  // `discover.test.ts`.
+  it("answers an overview, not a refusal, when the names alone overrun", async () => {
     const { run, payload } = await discoverWith(listing(3000, 2, 2));
-    expect(run.outcome).toBe("result_too_large");
-    expect(payload.message).toMatch(/3,000 metrics/);
-    // Every remedy must name something this tool's caller can actually do:
-    // it takes no arguments, so no `limit`, window or `granularity`.
-    const remedies = (payload.remedies as string[]).join(" ");
-    expect(remedies).not.toMatch(/`limit`|granularity|time window/);
-    expect(remedies).toMatch(/`query` tool/);
+    expect(run.outcome).toBe("ok");
+    expect(run.detail).toBe("overview");
+    expect(payload.omitted).toBe("metrics");
+    expect(payload.metricCount).toBe(3000);
+    expect(payload.overview).toEqual([
+      { service: "checkout", type: "Gauge", count: 3000 },
+    ]);
   });
 });

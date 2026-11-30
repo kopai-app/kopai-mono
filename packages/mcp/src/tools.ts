@@ -1,6 +1,18 @@
 import { kopaiQuery, kopaiQueryCompiler, type datasource } from "@kopai/core";
 
 import {
+  hasFilters,
+  identityOf,
+  matcher,
+  nothingMatches,
+  overviewAnswer,
+  pageAnswer,
+  parseDiscoverArguments,
+  sortedUnique,
+  type DiscoverAnswer,
+  type MetricIdentity,
+} from "./discover.js";
+import {
   DISCOVERY_RESOURCE_LIMIT_REMEDIES,
   DISCOVERY_SIZE_REMEDIES,
   isResourceLimitError,
@@ -16,7 +28,7 @@ import {
   prefixIssuePaths,
   type ToolResult,
 } from "./results.js";
-import type { ToolCallOutcome, ToolLogger } from "./types.js";
+import type { ToolCallDetail, ToolCallOutcome, ToolLogger } from "./types.js";
 
 export interface ToolContext {
   readTelemetryDatasource: datasource.ReadTelemetryDatasource;
@@ -35,6 +47,8 @@ export interface ToolRun {
   result: ToolResult;
   outcome: ToolCallOutcome;
   rowCount?: number;
+  /** Set on an `ok` `metrics_discover` answer only; see `ToolCallDetail`. */
+  detail?: ToolCallDetail;
 }
 
 function invalidInput(
@@ -100,8 +114,8 @@ export function tooExpensive(
  * resource limit is logged: it is the caller's query, but which queries the
  * datasource cannot afford is for whoever runs it to know.
  *
- * `limitRemedies` is for `metrics_discover`, which takes no arguments and so
- * cannot narrow a window.
+ * `limitRemedies` is for `metrics_discover`, which has no window to narrow,
+ * and whose filters do not make the read cheaper.
  */
 export function fromThrown(
   error: unknown,
@@ -279,45 +293,28 @@ export async function runQueryTool(
 }
 
 /** A metric with its attribute values dropped, keys kept. */
-interface MetricWithAttributeKeys {
-  name: string;
-  type: string;
-  unit?: string;
-  description?: string;
+interface MetricWithAttributeKeys extends MetricIdentity {
   attributeKeys: string[];
   resourceAttributeKeys: string[];
-}
-
-/** A metric stripped to what cannot be guessed or derived. */
-type MetricIdentityOnly = Omit<
-  MetricWithAttributeKeys,
-  "attributeKeys" | "resourceAttributeKeys"
->;
-
-function identityOf(metric: datasource.DiscoveredMetric): MetricIdentityOnly {
-  const { name, type, unit, description } = metric;
-  return {
-    name,
-    type,
-    ...(unit === undefined ? {} : { unit }),
-    ...(description === undefined ? {} : { description }),
-  };
 }
 
 /**
  * The discovery listing, given up a piece at a time until it fits.
  *
- * WHY degrade rather than refuse: `metrics_discover` takes no arguments, so a
- * caller handed `result_too_large` has nothing to change and no way to learn a
- * metric name — which the `query` tool's own description tells them to do
- * first. The values seen on each attribute are the bulk of the document and
- * the metric names are the part that cannot be guessed, so they are given up in
- * that order, and the response says which step was taken rather than leaving a
- * thinner answer to pass as the whole one.
+ * WHY degrade rather than refuse: a caller handed `result_too_large` has no
+ * way to learn a metric name — which the `query` tool's own description tells
+ * them to do first. The values seen on each attribute are the bulk of the
+ * document and the metric names are the part that cannot be guessed, so they
+ * are given up in that order, and the response says which step was taken
+ * rather than leaving a thinner answer to pass as the whole one.
+ *
+ * Each step keeps the datasource's order. When even the last one does not
+ * fit, the caller gets an overview or a page of a cut list (`discover.ts`).
  */
-function degradations(
-  full: datasource.MetricsDiscoveryResult
-): { payload: Record<string, unknown>; omitted?: string }[] {
+function degradations(full: datasource.MetricsDiscoveryResult): {
+  payload: Record<string, unknown>;
+  omitted?: "attributeValues" | "attributes";
+}[] {
   return [
     { payload: { ...full } },
     {
@@ -345,9 +342,38 @@ function degradations(
   ];
 }
 
+function discoverAnswered(
+  answer: DiscoverAnswer,
+  detail: ToolCallDetail
+): ToolRun {
+  if (!answer.ok) return tooLarge(answer.message, DISCOVERY_SIZE_REMEDIES);
+  return {
+    result: okResult(answer.payload),
+    outcome: "ok",
+    rowCount: answer.rowCount,
+    detail,
+  };
+}
+
+/**
+ * Lists the metrics in this workspace, filtered by `service`, `metricType`
+ * and `nameContains` when given, and paged by `cursor`.
+ *
+ * In order: the listing, through the steps in {@link degradations}, for a call
+ * without a cursor; then, when no step fits, an overview for a call with no
+ * filters and the first page of a cut list for one with filters. A call with
+ * a cursor always gets a page.
+ */
 export async function runMetricsDiscoverTool(
+  input: unknown,
   ctx: ToolContext
 ): Promise<ToolRun> {
+  // Before the listing is read: on a large workspace the read is the
+  // expensive part, and a mistyped filter is not worth seconds of it.
+  const parsed = parseDiscoverArguments(input);
+  if (!parsed.ok) return invalidInput(parsed.message, parsed.issues);
+  const { filters, after } = parsed.value;
+
   let full: datasource.MetricsDiscoveryResult;
   try {
     full = await ctx.readTelemetryDatasource.discoverMetrics({
@@ -357,23 +383,45 @@ export async function runMetricsDiscoverTool(
     return fromThrown(error, ctx.logger, DISCOVERY_RESOURCE_LIMIT_REMEDIES);
   }
 
-  // Serialization is outside the try: a payload this cannot stringify is not an
-  // upstream failure, and reporting it as one blamed the datasource for a bug
-  // here.
-  let serialized = "";
-  for (const stage of degradations(full)) {
-    serialized = JSON.stringify(stage.payload);
-    if (serialized.length <= MAX_RESULT_CHARACTERS) {
+  // Everything below is outside the try: a payload this cannot stringify is
+  // not an upstream failure, and reporting it as one blamed the datasource for
+  // a bug here.
+  const filtered = hasFilters(filters);
+  const matching = filtered
+    ? full.metrics.filter(matcher(filters))
+    : full.metrics;
+
+  // A cursor is a position in a cut list, so a call with one always gets a
+  // page, even when what is left would now fit at one of the steps.
+  if (after === undefined) {
+    if (filtered && matching.length === 0) {
       return {
-        result: okResult(stage.payload),
+        result: okResult(nothingMatches()),
         outcome: "ok",
-        rowCount: full.metrics.length,
+        rowCount: 0,
+        detail: "full",
       };
+    }
+    // With no filters this is exactly the answer the tool gave before it had
+    // any: same steps, same payloads, same order.
+    const listing = filtered ? { ...full, metrics: matching } : full;
+    for (const stage of degradations(listing)) {
+      if (JSON.stringify(stage.payload).length <= MAX_RESULT_CHARACTERS) {
+        return {
+          result: okResult(stage.payload),
+          outcome: "ok",
+          rowCount: matching.length,
+          detail: stage.omitted ?? "full",
+        };
+      }
+    }
+    if (!filtered) {
+      return discoverAnswered(overviewAnswer(full.metrics), "overview");
     }
   }
 
-  return tooLarge(
-    `The listing of ${full.metrics.length.toLocaleString("en-US")} metrics serialized to ${serialized.length.toLocaleString("en-US")} characters even without their attributes, above the ${MAX_RESULT_CHARACTERS.toLocaleString("en-US")} the host will accept.`,
-    DISCOVERY_SIZE_REMEDIES
+  return discoverAnswered(
+    pageAnswer(sortedUnique(matching), filters, after),
+    "truncated"
   );
 }

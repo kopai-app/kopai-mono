@@ -93,13 +93,41 @@ describe("registerTools", () => {
     );
     expect(query?.config.description).toMatch(/two calls/);
     expect(query?.config.description).toMatch(/metrics_discover/);
-    expect(tools.find((t) => t.name === "metrics_discover")?.config.title).toBe(
-      "Discover metrics"
+    const discover = tools.find((t) => t.name === "metrics_discover");
+    expect(discover?.config.title).toBe("Discover metrics");
+    expect(discover?.config.description).toMatch(/150,000 characters/);
+    // It has arguments now; the description used to say it had none.
+    expect(discover?.config.description).not.toMatch(/Takes no arguments/);
+    expect(discover?.config.description).toMatch(
+      /`service`, `metricType` and `nameContains`/
     );
+    expect(discover?.config.description).toMatch(/nextCursor/);
+  });
+
+  // The handler used to be registered as `async () => ...`, so whatever a
+  // caller sent was dropped and every call was answered as unfiltered.
+  it("hands metrics_discover its arguments", async () => {
+    const events: { outcome: string }[] = [];
+    const { server, tools } = recordingServer();
+    registerTools(server, {
+      readTelemetryDatasource: fakeDatasource(),
+      onToolCall: (e) => events.push(e),
+    });
+    const result = (await tools[1]?.handler({ service: "" })) as {
+      structuredContent?: { error?: string; issues?: { path: string }[] };
+    };
+    expect(result.structuredContent?.error).toBe("invalid_input");
+    expect(result.structuredContent?.issues?.[0]?.path).toBe("service");
+    expect(events.map((e) => e.outcome)).toEqual(["invalid_input"]);
   });
 
   it("fires onToolCall exactly once per call, with the outcome", async () => {
-    const events: { tool: string; outcome: string; rowCount?: number }[] = [];
+    const events: {
+      tool: string;
+      outcome: string;
+      rowCount?: number;
+      detail?: string;
+    }[] = [];
     const { server, tools } = recordingServer();
     registerTools(server, {
       readTelemetryDatasource: fakeDatasource(),
@@ -114,6 +142,10 @@ describe("registerTools", () => {
     await tools[1]?.handler({});
     expect(events).toHaveLength(2);
     expect(events[1]?.tool).toBe("metrics_discover");
+    // How much of the listing the answer carried, and how many metrics.
+    expect(events[1]?.detail).toBe("full");
+    expect(events[1]?.rowCount).toBe(0);
+    expect(events[0]).not.toHaveProperty("detail");
   });
 
   it("reports the outcome of a failure, not just of a success", async () => {

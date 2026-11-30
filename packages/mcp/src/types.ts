@@ -27,6 +27,31 @@ export const TOOL_CALL_OUTCOMES = [
 export type ToolCallOutcome = (typeof TOOL_CALL_OUTCOMES)[number];
 
 /**
+ * How much of the listing an `ok` `metrics_discover` answer carries:
+ *
+ * - `full`, `attributeValues`, `attributes`: the listing, whole or with that
+ *   part omitted to fit the size limit, with or without filters. `full` also
+ *   covers a filtered call that matched nothing.
+ * - `overview`: counts per `service.name` and type instead of the listing,
+ *   whether or not the overview itself was cut.
+ * - `truncated`: one page of a list cut to fit, including the last page and an
+ *   empty one.
+ *
+ * WHY on the event: an `ok` from this tool ranges from everything to a count
+ * per service, and the outcome alone cannot tell a host how often callers get
+ * which.
+ */
+export const TOOL_CALL_DETAILS = [
+  "full",
+  "attributeValues",
+  "attributes",
+  "overview",
+  "truncated",
+] as const;
+
+export type ToolCallDetail = (typeof TOOL_CALL_DETAILS)[number];
+
+/**
  * The one method this package calls on a logger.
  *
  * Structural rather than Fastify's own type: the tool layer knows nothing
@@ -50,8 +75,13 @@ export interface ToolCallEvent {
   tool: string;
   outcome: ToolCallOutcome;
   durationMs: number;
-  /** Rows returned, when the tool returned rows. */
+  /**
+   * Rows returned, when the tool returned rows. For `metrics_discover`, the
+   * metrics or overview rows in this answer.
+   */
   rowCount?: number;
+  /** Set on an `ok` `metrics_discover` answer only. See {@link ToolCallDetail}. */
+  detail?: ToolCallDetail;
   request: FastifyRequest;
 }
 
