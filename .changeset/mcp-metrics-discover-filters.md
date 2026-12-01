@@ -40,7 +40,11 @@ For hosts:
   `rowCount` is the number of metrics or overview rows in the answer.
   `TOOL_CALL_DETAILS`, `ToolCallDetail` and `DISCOVER_ARGUMENT_LIMITS` are
   exported.
-- `runMetricsDiscoverTool` takes `(input, ctx)`, as `runQueryTool` does.
+- `runMetricsDiscoverTool` takes `(input, ctx)`, as `runQueryTool` does. This
+  breaks a direct caller of `runMetricsDiscoverTool(ctx)`: call
+  `runMetricsDiscoverTool({}, ctx)` for the previous answer. Arguments are
+  now validated, so an unknown key, which the tool used to ignore, is
+  `invalid_input`.
 - `DISCOVERY_SIZE_REMEDIES` names the filters. It is now returned only when a
   single overview row or metric does not fit on its own, or a page's cursor
   would be above its 16,384-character cap.

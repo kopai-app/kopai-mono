@@ -719,6 +719,34 @@ describe("metrics_discover cursors (acceptance 5)", () => {
       "Histogram",
     ]);
   });
+
+  it("returns and accepts a cursor of exactly the 16,384-character cap", async () => {
+    const filters = { service: "checkout" };
+    const cursorFor = (name: string) =>
+      encodeCursor({ v: 1, f: filters, k: [name, "Gauge"] });
+    // Each "a" adds one UTF-8 byte, so some length lands on the cap exactly.
+    let length = 1;
+    while (
+      cursorFor("a".repeat(length)).length < DISCOVER_ARGUMENT_LIMITS.cursor
+    ) {
+      length += 1;
+    }
+    const atCap = "a".repeat(length);
+    expect(cursorFor(atCap)).toHaveLength(DISCOVER_ARGUMENT_LIMITS.cursor);
+
+    // Descriptions this long hold each page to one entry.
+    const listing = [atCap, "b1", "b2"].map((name) =>
+      metric(name, { description: "d".repeat(100_000) })
+    );
+    const pages = await pageThrough(() => listing, filters);
+    expect(pages.map((p) => entriesOf(p).map((m) => m.name))).toEqual([
+      [atCap],
+      ["b1"],
+      ["b2"],
+    ]);
+    expect(pages[0]?.nextCursor).toHaveLength(DISCOVER_ARGUMENT_LIMITS.cursor);
+    expect(decodeCursor(pages[0]?.nextCursor).k).toEqual([atCap, "Gauge"]);
+  });
 });
 
 describe("metrics_discover input (acceptance 6)", () => {
