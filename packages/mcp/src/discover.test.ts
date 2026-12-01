@@ -909,7 +909,7 @@ describe("metrics_discover input (acceptance 6)", () => {
       const note = await noteFor(listing, { service: "service.150" });
       expect(note).toMatch(/`service` must equal a `service.name` value/);
       expect(note).toMatch(
-        /But 2 metrics are reported by more than 100 services, and only 100 `service.name` values are kept for each, so this service may report them\. To list them, call again without `service`/
+        /But 2 metrics may be reported by more than 100 services, and only 100 `service.name` values are kept for each, so this service may report them\. To list them, call again without `service`/
       );
     });
 
@@ -919,7 +919,7 @@ describe("metrics_discover input (acceptance 6)", () => {
         nameContains: "HTTP",
       });
       expect(note).toMatch(
-        /But 1 metric matching the other filters is reported by more than 100 services.*may report it\. To list it,/
+        /But 1 metric matching the other filters may be reported by more than 100 services.*may report it\. To list it,/
       );
     });
 

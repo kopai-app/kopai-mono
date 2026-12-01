@@ -351,7 +351,11 @@ function serviceNamesOf(metric: DiscoveredMetric): readonly string[] {
  */
 const SERVICE_NAMES_KEPT = 100;
 
-/** Whether a metric's `service.name` values were cut at that cap. */
+/**
+ * Whether a metric's `service.name` values may have been cut at that cap.
+ * `_truncated` covers all of a metric's resource attributes, not one key, so a
+ * metric with exactly 100 services and another attribute cut passes too.
+ */
 function servicesCut(metric: DiscoveredMetric): boolean {
   return (
     metric.resourceAttributes?._truncated === true &&
@@ -457,12 +461,12 @@ const MAX = MAX_RESULT_CHARACTERS.toLocaleString("en-US");
 /**
  * The filtered call that matched nothing. It replaces the first step.
  *
- * WHY count the metrics whose services were cut: one reported by more than
- * 100 services is matched against only the 100 discovery kept, so for a
- * `service` filter an empty answer is not proof that the service reports none.
- * The ones that pass the other filters are those it may have missed, and the
- * note says how to list them rather than leave the empty answer to read as
- * definite.
+ * WHY count the metrics whose services may have been cut: one reported by
+ * more than 100 services is matched against only the 100 discovery kept, so
+ * for a `service` filter an empty answer is not proof that the service reports
+ * none. The ones that pass the other filters are those it may have missed, and
+ * the note says how to list them rather than leave the empty answer to read as
+ * definite. It says "may": the cut flag does not name the attribute.
  */
 export function nothingMatches(
   metrics: readonly DiscoveredMetric[],
@@ -487,7 +491,7 @@ export function nothingMatches(
   return {
     metrics: [],
     total: 0,
-    note: `No metric matches these filters. \`service\` must equal a \`service.name\` value exactly, and \`nameContains\` matches part of the name, ignoring ASCII case. But ${counted}${matching} ${one ? "is" : "are"} reported by more than ${SERVICE_NAMES_KEPT} services, and only ${SERVICE_NAMES_KEPT} \`service.name\` values are kept for each, so this service may report ${them}. To list ${them}, call again without \`service\`, narrowing with \`metricType\` or \`nameContains\` instead.`,
+    note: `No metric matches these filters. \`service\` must equal a \`service.name\` value exactly, and \`nameContains\` matches part of the name, ignoring ASCII case. But ${counted}${matching} may be reported by more than ${SERVICE_NAMES_KEPT} services, and only ${SERVICE_NAMES_KEPT} \`service.name\` values are kept for each, so this service may report ${them}. To list ${them}, call again without \`service\`, narrowing with \`metricType\` or \`nameContains\` instead.`,
   };
 }
 
