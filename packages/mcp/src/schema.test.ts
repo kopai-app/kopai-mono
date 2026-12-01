@@ -1,5 +1,5 @@
 /// <reference types="vitest/globals" />
-import { kopaiQuery } from "@kopai/core";
+import { kopaiQuery, type datasource } from "@kopai/core";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { z } from "zod";
 
@@ -8,6 +8,7 @@ import {
   METRICS_DISCOVER_TOOL_INPUT_SCHEMA,
   QUERY_TOOL_INPUT_SCHEMA,
 } from "./schema.js";
+import { runMetricsDiscoverTool } from "./tools.js";
 
 const RAW_SCHEMA = z.toJSONSchema(z.object({ query: kopaiQuery.KopaiQuery }), {
   io: "input",
@@ -454,9 +455,66 @@ describe("dedupe is lossless on the real query schema", () => {
 });
 
 describe("METRICS_DISCOVER_TOOL_INPUT_SCHEMA", () => {
-  it("is an empty object schema that accepts an empty argument list", () => {
-    const validate = compile(METRICS_DISCOVER_TOOL_INPUT_SCHEMA);
+  const validate = compile(METRICS_DISCOVER_TOOL_INPUT_SCHEMA);
+
+  it("is an object schema with no conditional at its root", () => {
     expect(METRICS_DISCOVER_TOOL_INPUT_SCHEMA.type).toBe("object");
-    expect(validate({})).toBe(true);
+    for (const keyword of ["anyOf", "oneOf", "allOf", "if", "required"]) {
+      expect(METRICS_DISCOVER_TOOL_INPUT_SCHEMA).not.toHaveProperty(keyword);
+    }
+    expect(
+      Object.keys(
+        METRICS_DISCOVER_TOOL_INPUT_SCHEMA.properties as Record<string, unknown>
+      )
+    ).toEqual(["service", "metricType", "nameContains", "cursor"]);
+  });
+
+  // The handler validates on its own — the SDK's validator is pass-through —
+  // so the document must not advertise a different rule from the one applied.
+  // Each case is run through both.
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ["no arguments", {}, true],
+    [
+      "every argument",
+      { service: "a", metricType: "Gauge", nameContains: "b", cursor: "c" },
+      true,
+    ],
+    ["an unknown key", { name: "x" }, false],
+    ["an empty `service`", { service: "" }, false],
+    ["an empty `nameContains`", { nameContains: "" }, false],
+    ["an empty `cursor`", { cursor: "" }, false],
+    ["a wrongly cased `metricType`", { metricType: "gauge" }, false],
+    // Code points, not UTF-16 units: 512 units, 256 code points.
+    ["a `service` of 256 emoji", { service: "\u{1F600}".repeat(256) }, true],
+    ["a `service` of 257 emoji", { service: "\u{1F600}".repeat(257) }, false],
+    [
+      "a `nameContains` of 255 emoji",
+      { nameContains: "\u{1F600}".repeat(255) },
+      true,
+    ],
+    [
+      "a `nameContains` of 256 characters",
+      { nameContains: "x".repeat(256) },
+      false,
+    ],
+    ["a `cursor` of 16,385 characters", { cursor: "A".repeat(16_385) }, false],
+  ])("judges %s the way the handler does", async (_, input, accepted) => {
+    expect(validate(input)).toBe(accepted);
+    const run = await runMetricsDiscoverTool(input, {
+      readTelemetryDatasource: {
+        discoverMetrics: async () => ({ metrics: [] }),
+      } as unknown as datasource.ReadTelemetryDatasource,
+    });
+    // An accepted cursor of "c" is still not one this tool returned. The
+    // schema cannot know that, so that is the one issue allowed to remain.
+    const issues = (run.result.structuredContent as { issues?: unknown[] })
+      .issues;
+    if (accepted && input.cursor !== undefined) {
+      expect(issues).toEqual([
+        { path: "cursor", message: "Not a cursor this tool returned." },
+      ]);
+    } else {
+      expect(run.outcome).toBe(accepted ? "ok" : "invalid_input");
+    }
   });
 });

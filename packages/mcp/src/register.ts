@@ -20,6 +20,8 @@ import {
 } from "./tools.js";
 import {
   TOOL_CALL_OUTCOMES,
+  type ToolCallDetail,
+  type ToolCallEvent,
   type ToolCallOutcome,
   type ToolLogger,
 } from "./types.js";
@@ -60,16 +62,21 @@ const QUERY_DESCRIPTION = [
   // one of them.
   "An aggregate returns one row per distinct grouping, multiplied by the number of time buckets when `output` is a time series; that product is what the row cap applies to, not the number of records scanned.",
   "Ranking over time takes two calls: a `summary` ordered by the measure to find the top groups, then a `timeSeries` filtered to those groups with `in`. One query cannot do both, because the ordering that picks them and the bucketing that draws them compete for the same `limit`.",
-  "For metrics, `metrics_discover` lists each metric's attribute keys and the values seen on them, which is how to judge a grouping column's cardinality before querying.",
+  // Qualified because on a large workspace `metrics_discover` returns the
+  // values only for a call its filters narrow enough; the sentence used to
+  // promise them for every call.
+  "For metrics, `metrics_discover` lists each metric's attribute keys and the values seen on them, which is how to judge a grouping column's cardinality before querying; on a large workspace it does so for a call whose filters narrow the listing enough to fit.",
 ].join(" ");
 
 const METRICS_DISCOVER_DESCRIPTION = [
   "List the metrics present in this workspace, with each metric's type, unit, description and the attribute keys and values seen on it.",
-  "Takes no arguments.",
+  "All arguments are optional: `service`, `metricType` and `nameContains` filter the listing, and a metric is listed when it matches every filter given.",
   // Stated because the tool promises attribute values above, and a caller that
   // gets a response without them is owed the reason in the description as well
   // as in the response.
   `A listing above ${MAX_RESULT_CHARACTERS.toLocaleString("en-US")} characters is returned without its attribute values, or without its attributes, and the response names what was omitted.`,
+  // The two answers that are not a listing at all, stated for the same reason.
+  "When it does not fit even without attributes, a call with no arguments returns an overview instead, the number of metrics for each `service.name` and type, and a filtered call returns the matching metrics without attributes, sorted by name and type, in pages linked by `nextCursor`.",
 ].join(" ");
 
 /** The tools this package registers itself. A host tool may not reuse them. */
@@ -78,14 +85,10 @@ export const BUILT_IN_TOOL_NAMES = ["query", "metrics_discover"] as const;
 export interface RegisterToolsOptions extends ToolContext {
   /**
    * Called once per completed tool call, after the result is built and before
-   * it is returned.
+   * it is returned. The event `mcpRoutes` hands its own observer, without the
+   * request, which `routes.ts` attaches.
    */
-  onToolCall?: (event: {
-    tool: string;
-    outcome: ToolCallOutcome;
-    durationMs: number;
-    rowCount?: number;
-  }) => void;
+  onToolCall?: (event: Omit<ToolCallEvent, "request">) => void;
 }
 
 /** A completed run of any tool, built-in or host. */
@@ -93,6 +96,7 @@ interface Run<R> {
   result: R;
   outcome: ToolCallOutcome;
   rowCount?: number;
+  detail?: ToolCallDetail;
 }
 
 /**
@@ -112,8 +116,7 @@ function observedCall(opts: RegisterToolsOptions) {
   const observe = (
     tool: string,
     startedAt: number,
-    outcome: ToolCallOutcome,
-    rowCount?: number
+    { outcome, rowCount, detail }: Omit<Run<unknown>, "result">
   ): void => {
     if (!opts.onToolCall) return;
     // Guarded: an observer that throws is the host application's problem and
@@ -124,6 +127,7 @@ function observedCall(opts: RegisterToolsOptions) {
         outcome,
         durationMs: Date.now() - startedAt,
         ...(rowCount !== undefined ? { rowCount } : {}),
+        ...(detail !== undefined ? { detail } : {}),
       });
     } catch {
       // deliberately swallowed
@@ -141,7 +145,7 @@ function observedCall(opts: RegisterToolsOptions) {
     } catch (error) {
       run = fromThrown(error, opts.logger);
     }
-    observe(tool, startedAt, run.outcome, run.rowCount);
+    observe(tool, startedAt, run);
     return run.result;
   };
 }
@@ -184,8 +188,10 @@ export function registerTools(
       ),
       annotations: { ...READ_ONLY, title: "Discover metrics" },
     },
-    async () =>
-      call<ToolResult>("metrics_discover", () => runMetricsDiscoverTool(opts))
+    async (input: unknown) =>
+      call<ToolResult>("metrics_discover", () =>
+        runMetricsDiscoverTool(input, opts)
+      )
   );
 }
 

@@ -81,7 +81,12 @@ claude mcp add --transport http local-kopai http://localhost:8000/mcp
 Use your `PORT` if you changed it. The server exposes two tools:
 
 - `query` - search and aggregate traces, logs and metrics
-- `metrics_discover` - list the metrics that exist, with their attributes
+- `metrics_discover` - list the metrics that exist, with their attributes.
+  Optional filters (`service`, `metricType`, `nameContains`) narrow the list.
+  A list too large for one answer drops its attribute values, then its
+  attributes; if it is still too large, a filtered list comes a page at a time
+  (`nextCursor`), and an unfiltered one becomes a count of metrics per service
+  and type
 
 It works with MCP clients that run on your machine outside a browser, such as
 Claude Code or the MCP Inspector's CLI:

@@ -1,5 +1,6 @@
 export { dedupe } from "./dedupe.js";
 export {
+  DISCOVER_ARGUMENT_LIMITS,
   DISCOVERY_SIZE_REMEDIES,
   LIMITS,
   MAX_RESULT_CHARACTERS,
@@ -38,9 +39,11 @@ export {
   type ToolRun,
 } from "./tools.js";
 export {
+  TOOL_CALL_DETAILS,
   TOOL_CALL_OUTCOMES,
   type HostTools,
   type McpRoutesOptions,
+  type ToolCallDetail,
   type ToolCallEvent,
   type ToolCallOutcome,
 } from "./types.js";

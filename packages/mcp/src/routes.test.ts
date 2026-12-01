@@ -207,6 +207,24 @@ describe("mcpRoutes — POST", () => {
     expect(h.events[0]?.outcome).toBe("ok");
     expect(h.events[0]?.request.headers["x-tenant"]).toBe("globex");
   });
+
+  it("hands the host a metrics_discover call's detail and row count", async () => {
+    h.events.length = 0;
+    await rpc(h.url, toolsCall("metrics_discover", { service: "checkout" }), {
+      "x-tenant": "globex",
+    });
+    expect(h.events).toHaveLength(1);
+    expect(h.events[0]).toMatchObject({
+      tool: "metrics_discover",
+      outcome: "ok",
+      rowCount: 0,
+      detail: "full",
+    });
+    expect(h.events[0]?.request.headers["x-tenant"]).toBe("globex");
+    // The query tool's answers carry no `detail`.
+    await rpc(h.url, toolsCall("query", rawQuery));
+    expect(h.events[1]).not.toHaveProperty("detail");
+  });
 });
 
 describe("mcpRoutes — method handling", () => {

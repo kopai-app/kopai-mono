@@ -59,6 +59,59 @@ async function writeSpan(opts: {
   });
 }
 
+/**
+ * Writes one data point per metric, grouped by service.
+ *
+ * Every data point carries an attribute: `DbDatasource` builds its listing
+ * from attribute rows, so a metric with none would never be listed there.
+ */
+async function writeMetrics(
+  metrics: {
+    name: string;
+    type: "Gauge" | "Sum";
+    service?: string;
+    description?: string;
+  }[]
+) {
+  const services = [...new Set(metrics.map((m) => m.service ?? "checkout"))];
+  const dataPoints = [
+    {
+      asDouble: 1,
+      timeUnixNano: "1700000000000000000",
+      startTimeUnixNano: "1700000000000000000",
+      attributes: [{ key: "http.route", value: { stringValue: "/orders" } }],
+    },
+  ];
+  await ds.writeMetrics({
+    resourceMetrics: services.map((service) => ({
+      resource: {
+        attributes: [{ key: "service.name", value: { stringValue: service } }],
+      },
+      scopeMetrics: [
+        {
+          scope: { name: "test-scope" },
+          metrics: metrics
+            .filter((m) => (m.service ?? "checkout") === service)
+            .map((m) => ({
+              name: m.name,
+              unit: "1",
+              description: m.description ?? "A metric.",
+              ...(m.type === "Gauge"
+                ? { gauge: { dataPoints } }
+                : {
+                    sum: {
+                      aggregationTemporality: 2,
+                      isMonotonic: true,
+                      dataPoints,
+                    },
+                  }),
+            })),
+        },
+      ],
+    })),
+  });
+}
+
 /** Sends a JSON-RPC tools/call and returns the tool's parsed payload. */
 async function callTool(name: string, args: unknown) {
   const res = await fetch(url, {
@@ -239,6 +292,164 @@ describe("against a real SQLite datasource", () => {
     expect(res.isError).toBe(false);
     const metrics = res.structured?.metrics as Array<{ name: string }>;
     expect(metrics.map((m) => m.name)).toContain("orders.placed");
+  });
+
+  it("discovers with no `arguments` at all, as with an empty object", async () => {
+    await writeMetrics([{ name: "orders.placed", type: "Sum" }]);
+    const res = await callTool("metrics_discover", undefined);
+    expect(res.isError).toBe(false);
+    const metrics = res.structured?.metrics as Array<{ name: string }>;
+    expect(metrics.map((m) => m.name)).toEqual(["orders.placed"]);
+  });
+
+  it("discovers real metrics filtered by service and type, attributes included", async () => {
+    await writeMetrics([
+      { name: "orders.placed", type: "Sum" },
+      { name: "orders.latency", type: "Gauge" },
+      { name: "invoices.sent", type: "Sum", service: "billing" },
+    ]);
+
+    const res = await callTool("metrics_discover", {
+      service: "checkout",
+      metricType: "Sum",
+    });
+    expect(res.isError).toBe(false);
+    const metrics = res.structured?.metrics as Array<{
+      name: string;
+      attributes: { values: Record<string, string[]> };
+    }>;
+    expect(metrics.map((m) => m.name)).toEqual(["orders.placed"]);
+    expect(metrics[0]?.attributes.values).toEqual({
+      "http.route": ["/orders"],
+    });
+  });
+
+  it("pages through real metrics by cursor, each exactly once and in order", async () => {
+    // Written in reverse, so the order is the tool's. 2,000-character
+    // descriptions: 100 of them do not fit in one answer.
+    const names = Array.from(
+      { length: 100 },
+      (_, i) => `orders.metric.${String(99 - i).padStart(3, "0")}`
+    );
+    await writeMetrics([
+      ...names.map((name) => ({
+        name,
+        type: "Gauge" as const,
+        description: "d".repeat(2000),
+      })),
+      { name: "orders.metric.billing", type: "Gauge", service: "billing" },
+    ]);
+
+    const listed: string[] = [];
+    let res = await callTool("metrics_discover", { service: "checkout" });
+    let pages = 1;
+    for (;;) {
+      expect(res.isError).toBe(false);
+      expect(res.structured?.truncated).toBe(true);
+      expect(res.structured?.total).toBe(100);
+      listed.push(
+        ...(res.structured?.metrics as Array<{ name: string }>).map(
+          (m) => m.name
+        )
+      );
+      const cursor = res.structured?.nextCursor;
+      if (cursor === null) break;
+      // The cursor alone: it carries the `service` filter.
+      res = await callTool("metrics_discover", { cursor });
+      pages += 1;
+    }
+    expect(pages).toBeGreaterThan(1);
+    expect(listed).toEqual([...names].reverse());
+  });
+
+  // `nameContains` is filtered in memory, `contains` in SQL. A model that
+  // finds a metric with one and queries it with the other must get the same
+  // names, `%`, `_` and `\` included.
+  it("matches `nameContains` as KopaiQuery's `contains` does on SQLite", async () => {
+    const names = [
+      "http.server.duration",
+      "HTTP.Client.Duration",
+      "disk.50%.used",
+      "disk.500.used",
+      "queue.a_b.depth",
+      "queue.axb.depth",
+      "path.a\\b.count",
+      "path.ab.count",
+      "CAFé.visits",
+      "cafÉ.orders",
+      "upstream.bytes",
+      "backup.Up.count",
+      "startup.time",
+    ];
+    await writeMetrics(names.map((name) => ({ name, type: "Gauge" })));
+
+    const needles = [
+      "http",
+      "HTTP",
+      "Duration",
+      "50%",
+      "%",
+      "_",
+      "a_b",
+      "\\",
+      "a\\b",
+      "up",
+      "UP",
+      "café",
+      "CAFÉ",
+      "é",
+      ".",
+      "nothing.matches",
+    ];
+    const answers = new Map<string, string[]>();
+    for (const needle of needles) {
+      const discovered = await callTool("metrics_discover", {
+        metricType: "Gauge",
+        nameContains: needle,
+      });
+      const queried = await callTool("query", {
+        query: {
+          signal: "metrics",
+          mode: "aggregate",
+          measures: [{ op: "COUNT", as: "points" }],
+          dimensions: ["MetricName"],
+          filters: [
+            { column: "MetricType", op: "eq", value: "Gauge" },
+            { column: "MetricName", op: "contains", value: needle },
+          ],
+          timeDimension: WIDE_WINDOW,
+          output: { type: "summary" },
+        },
+      });
+      expect(discovered.isError).toBe(false);
+      expect(queried.isError).toBe(false);
+      const viaDiscover = (
+        discovered.structured?.metrics as Array<{ name: string }>
+      )
+        .map((m) => m.name)
+        .sort();
+      const viaQuery = (
+        queried.structured?.data as Array<{ MetricName: string }>
+      )
+        .map((r) => r.MetricName)
+        .sort();
+      expect({ needle, names: viaDiscover }).toEqual({
+        needle,
+        names: viaQuery,
+      });
+      answers.set(needle, viaDiscover);
+    }
+    // Anchors, so the comparison cannot pass by both sides finding nothing.
+    expect(answers.get("up")).toEqual([
+      "backup.Up.count",
+      "startup.time",
+      "upstream.bytes",
+    ]);
+    expect(answers.get("%")).toEqual(["disk.50%.used"]);
+    expect(answers.get("_")).toEqual(["queue.a_b.depth"]);
+    expect(answers.get("\\")).toEqual(["path.a\\b.count"]);
+    expect(answers.get("é")).toEqual(["CAFé.visits"]);
+    expect(answers.get(".")).toHaveLength(names.length);
   });
 
   it("reports a real compiler rejection as invalid_input at `query`", async () => {
