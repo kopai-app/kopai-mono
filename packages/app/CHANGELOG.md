@@ -1,5 +1,12 @@
 # @kopai/app
 
+## 0.15.7
+
+### Patch Changes
+
+- Updated dependencies [2ab1e88]
+  - @kopai/mcp@0.4.3
+
 ## 0.15.6
 
 ### Patch Changes
