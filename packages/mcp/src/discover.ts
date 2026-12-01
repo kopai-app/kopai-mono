@@ -345,11 +345,27 @@ function serviceNamesOf(metric: DiscoveredMetric): readonly string[] {
 }
 
 /**
+ * The number of values both datasources keep per attribute. ClickHouse's
+ * discover table itself holds no more (`groupUniqArray(101)`), so the rest of
+ * a metric's services are not known to discovery at all.
+ */
+const SERVICE_NAMES_KEPT = 100;
+
+/** Whether a metric's `service.name` values were cut at that cap. */
+function servicesCut(metric: DiscoveredMetric): boolean {
+  return (
+    metric.resourceAttributes?._truncated === true &&
+    serviceNamesOf(metric).length >= SERVICE_NAMES_KEPT
+  );
+}
+
+/**
  * Whether a metric passes every filter given.
  *
  * `service` is an exact match on one of the metric's `service.name` values.
  * Both datasources keep at most 100 values per attribute, so a metric seen in
- * more services than that may be missed; the argument's description says so.
+ * more services than that may be missed; the argument's description says so,
+ * and so does the answer when nothing matches ({@link nothingMatches}).
  */
 export function matcher(
   filters: DiscoverFilters
@@ -438,9 +454,41 @@ const serializedLength = (value: unknown): number =>
 
 const MAX = MAX_RESULT_CHARACTERS.toLocaleString("en-US");
 
-/** The filtered call that matched nothing. It replaces the first step. */
-export function nothingMatches(): Record<string, unknown> {
-  return { metrics: [], total: 0, note: DISCOVER_NOTES.nothingMatches };
+/**
+ * The filtered call that matched nothing. It replaces the first step.
+ *
+ * WHY count the metrics whose services were cut: one reported by more than
+ * 100 services is matched against only the 100 discovery kept, so for a
+ * `service` filter an empty answer is not proof that the service reports none.
+ * The ones that pass the other filters are those it may have missed, and the
+ * note says how to list them rather than leave the empty answer to read as
+ * definite.
+ */
+export function nothingMatches(
+  metrics: readonly DiscoveredMetric[],
+  filters: DiscoverFilters
+): Record<string, unknown> {
+  const { service, ...others } = filters;
+  const passesOthers = matcher(others);
+  const missed =
+    service === undefined
+      ? 0
+      : sortedUnique(metrics.filter((m) => servicesCut(m) && passesOthers(m)))
+          .length;
+  if (missed === 0) {
+    return { metrics: [], total: 0, note: DISCOVER_NOTES.nothingMatches };
+  }
+  const one = missed === 1;
+  const counted = one
+    ? "1 metric"
+    : `${missed.toLocaleString("en-US")} metrics`;
+  const matching = hasFilters(others) ? " matching the other filters" : "";
+  const them = one ? "it" : "them";
+  return {
+    metrics: [],
+    total: 0,
+    note: `No metric matches these filters. \`service\` must equal a \`service.name\` value exactly, and \`nameContains\` matches part of the name, ignoring ASCII case. But ${counted}${matching} ${one ? "is" : "are"} reported by more than ${SERVICE_NAMES_KEPT} services, and only ${SERVICE_NAMES_KEPT} \`service.name\` values are kept for each, so this service may report ${them}. To list ${them}, call again without \`service\`, narrowing with \`metricType\` or \`nameContains\` instead.`,
+  };
 }
 
 /**
@@ -653,17 +701,23 @@ export function pageAnswer(
       : fitPage(sorted, start, filters, withoutDescription(first)));
 
   if (fitted === undefined) {
-    // Either the metric is too large on its own, or every page that could
-    // hold it would end on a cursor above the cap.
+    // The metric is too large on its own; or its cursor is above the cap; or
+    // it fits only with no cursor after it, and the metrics after it do not
+    // fit beside it. Each is named for what it is: blaming the name for the
+    // last one sent the caller after the wrong limit.
     const alone = serializedLength(
       page([withoutDescription(first)], total, null, DISCOVER_NOTES.page)
     );
+    const cursorTooLong =
+      encodeCursor(filters, next).length > DISCOVER_ARGUMENT_LIMITS.cursor;
     return {
       ok: false,
       message:
         alone > MAX_RESULT_CHARACTERS
           ? `The next metric serialized to ${serializedLength(withoutDescription(first)).toLocaleString("en-US")} characters even without its description, above the ${MAX} the host will accept.`
-          : `The next metric's name is ${[...next.name].length.toLocaleString("en-US")} characters long, too long for a cursor of at most ${DISCOVER_ARGUMENT_LIMITS.cursor.toLocaleString("en-US")} characters, so the listing cannot be paged past it.`,
+          : cursorTooLong
+            ? `The next metric's name is ${[...next.name].length.toLocaleString("en-US")} characters long, too long for a cursor of at most ${DISCOVER_ARGUMENT_LIMITS.cursor.toLocaleString("en-US")} characters, so the listing cannot be paged past it.`
+            : `The next metric, without its description, and the cursor after it are together above the ${MAX} the host will accept, and the metrics after it do not fit beside it, so no page can hold it.`,
     };
   }
 

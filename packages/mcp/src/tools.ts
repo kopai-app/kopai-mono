@@ -396,7 +396,7 @@ export async function runMetricsDiscoverTool(
   if (after === undefined) {
     if (filtered && matching.length === 0) {
       return {
-        result: okResult(nothingMatches()),
+        result: okResult(nothingMatches(full.metrics, filters)),
         outcome: "ok",
         rowCount: 0,
         detail: "full",

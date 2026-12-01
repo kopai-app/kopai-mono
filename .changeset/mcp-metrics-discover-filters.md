@@ -27,7 +27,10 @@ a workspace of about 860 names or more was every call.
   `nextCursor` and a `note`. Paging ends when `nextCursor` is `null`. A call
   with only `cursor` uses the filters the cursor holds.
 - A filtered call that matches nothing answers
-  `{ metrics: [], total: 0, note }`.
+  `{ metrics: [], total: 0, note }`. Discovery keeps at most 100
+  `service.name` values per metric, so when `service` is sent and metrics
+  reported by more than 100 services pass the other filters, the note counts
+  them and says to call without `service` to list them.
 
 A successful answer can now be an overview or one page of a list. A caller
 that reads it, a live page in particular, should check `omitted` and

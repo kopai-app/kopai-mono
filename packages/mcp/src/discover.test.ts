@@ -880,6 +880,66 @@ describe("metrics_discover input (acceptance 6)", () => {
     );
   });
 
+  describe("a `service` that matches nothing, beside metrics whose services were cut at 100", () => {
+    const hundred = Array.from({ length: 100 }, (_, i) => `service.${i}`);
+    const cut = (name: string, type = "Gauge"): Metric => {
+      const m = metric(name, { type, services: hundred });
+      return {
+        ...m,
+        resourceAttributes: { ...m.resourceAttributes, _truncated: true },
+      };
+    };
+    const noteFor = async (listing: Metric[], input: unknown) => {
+      const { run, payload } = await discover(listing, input);
+      expect(run.outcome).toBe("ok");
+      expect(run.detail).toBe("full");
+      expect(run.rowCount).toBe(0);
+      expect(payload.metrics).toEqual([]);
+      expect(payload.total).toBe(0);
+      return payload.note as string;
+    };
+    const listing = [
+      cut("http.server.request.duration"),
+      cut("http.server.request.duration"),
+      cut("rpc.server.duration"),
+      metric("orders.placed", { type: "Sum" }),
+    ];
+
+    it("counts them, once each, and says how to list them", async () => {
+      const note = await noteFor(listing, { service: "service.150" });
+      expect(note).toMatch(/`service` must equal a `service.name` value/);
+      expect(note).toMatch(
+        /But 2 metrics are reported by more than 100 services, and only 100 `service.name` values are kept for each, so this service may report them\. To list them, call again without `service`/
+      );
+    });
+
+    it("counts only the ones that pass the other filters", async () => {
+      const note = await noteFor(listing, {
+        service: "service.150",
+        nameContains: "HTTP",
+      });
+      expect(note).toMatch(
+        /But 1 metric matching the other filters is reported by more than 100 services.*may report it\. To list it,/
+      );
+    });
+
+    it.each([
+      [
+        "none of them passes the other filters",
+        listing,
+        { service: "service.150", metricType: "Sum" },
+      ],
+      ["the call has no `service`", listing, { nameContains: "nowhere" }],
+      [
+        "100 services were not cut",
+        [metric("http.server.request.duration", { services: hundred })],
+        { service: "service.150" },
+      ],
+    ])("keeps the plain note when %s", async (_, metrics, input) => {
+      expect(await noteFor(metrics, input)).toBe(DISCOVER_NOTES.nothingMatches);
+    });
+  });
+
   it("answers an empty cursor page when the metrics after the cursor are gone", async () => {
     let listing = twoTypesEach(1000);
     const page1 = (await discover(() => listing, { nameContains: "paged" }))
@@ -974,6 +1034,21 @@ describe("metrics_discover overview cuts and size guards (acceptance 7)", () => 
     const message = await refusedWith(listing, { nameContains: "n" });
     expect(message).toMatch(
       /too long for a cursor of at most 16,384 characters/
+    );
+  });
+
+  it("names the result limit, not the cursor's, when the next metric fits only with no cursor after it", async () => {
+    // The first fits alone as a last page, and its cursor (about 12,000
+    // characters) is under the cap, but not both together; the second does
+    // not fit beside it.
+    const listing = [
+      { ...metric(`a${"n".repeat(8_999)}`), unit: "u".repeat(140_000) },
+      { ...metric("b"), unit: "u".repeat(2_000) },
+    ];
+    const message = await refusedWith(listing, { metricType: "Gauge" });
+    expect(message).not.toMatch(/too long for a cursor/);
+    expect(message).toMatch(
+      /the cursor after it are together above the 150,000 the host will accept/
     );
   });
 
