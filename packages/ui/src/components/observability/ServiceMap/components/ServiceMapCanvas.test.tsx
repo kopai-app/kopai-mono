@@ -29,16 +29,19 @@ import { initialViewport } from "../layout/viewport.js";
 import { installReactFlowJsdom } from "../test-utils/react-flow-jsdom.js";
 import { fixtureSnapshot } from "../test-utils/fixture-snapshot.js";
 import { detectColorMode } from "./color-mode.js";
+import { isRoutedMapEdge } from "./MapEdge.js";
 import { ServiceMapView, useMapLayout } from "./ServiceMap.js";
 import {
   FILTER_LABEL,
   ServiceMapCanvas,
+  allPositions,
   filterCounts,
   filtersFit,
   findBoxWidth,
   fitAllViewport,
   focusSet,
   matchesFilter,
+  renderableEdges,
   visibleFilters,
   type MapFilter,
   type ServiceMapCanvasProps,
@@ -929,5 +932,40 @@ describe("zoom control", () => {
     expect(v3.zoom).toBeCloseTo(fit.zoom, 2);
     expect(v3.x).toBeCloseTo(fit.x, 0);
     expect(v3.y).toBeCloseTo(fit.y, 0);
+  });
+});
+
+describe("edges", () => {
+  // jsdom measures no handles, so the drawn geometry is checked in
+  // MapEdge.test.ts; here, that every map edge takes the routing edge type
+  // and keeps the look and label of the others.
+  it("every map edge picks its own route, drawn and labelled like the others", async () => {
+    const snapshot = fixtureSnapshot(fixtureFrames("cycles").at(-1)!);
+    const { container } = render(<Canvas snapshot={snapshot} />);
+    await wait(50);
+    const pos = allPositions(layoutOf(snapshot));
+    const shown = renderableEdges(snapshot, pos);
+    const routed = shown.filter((e) =>
+      isRoutedMapEdge(pos.get(e.source)!, pos.get(e.target)!)
+    );
+    expect(routed.length).toBeGreaterThan(0);
+    expect(routed.length).toBeLessThan(shown.length);
+    const roles = new Set<string | null>();
+    for (const e of shown) {
+      const g = container.querySelector(
+        `.react-flow__edge[data-id="${e.id}"]`
+      )!;
+      const path = edgePath(container, e.id);
+      expect(g.classList.contains("react-flow__edge-map")).toBe(true);
+      expect(g.classList.contains("sm-edge")).toBe(true);
+      expect(path.style.strokeLinecap).toBe("round");
+      expect(Number(path.style.strokeWidth)).toBeGreaterThan(0);
+      expect(path.getAttribute("marker-end")).toMatch(/^url\(.*-arrow-/);
+      expect(
+        g.getAttribute("aria-label")!.startsWith(`${e.source} to ${e.target}: `)
+      ).toBe(true);
+      roles.add(g.getAttribute("role"));
+    }
+    expect(roles.size).toBe(1);
   });
 });

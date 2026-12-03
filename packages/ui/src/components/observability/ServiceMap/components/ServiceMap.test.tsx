@@ -491,18 +491,29 @@ describe("ServiceMapView (shop20)", () => {
   it("Escape and the close button close the details; Escape typed in Find does not", async () => {
     const { container } = render(<ServiceMapView snapshot={shopFrame1()} />);
     await act(async () => {});
-    const open = () =>
-      fireEvent.click(screen.getByTestId("sm-node-api-gateway"));
+    const card = () => screen.getByTestId("sm-node-api-gateway");
+    const open = () => fireEvent.click(card());
 
+    // Escape on the card.
     open();
     expect(screen.getByTestId("sm-details-panel")).toBeTruthy();
-    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(fireEvent.keyDown(card(), { key: "Escape" })).toBe(false);
     expect(screen.queryByTestId("sm-details-panel")).toBeNull();
     expect(
       screen.getByTestId("sm-node-api-gateway").getAttribute("aria-pressed")
     ).toBe("false");
     // Nothing is dimmed any more.
     expect(container.querySelectorAll(".sm-out-of-focus")).toHaveLength(0);
+
+    // Escape inside the panel.
+    open();
+    fireEvent.keyDown(
+      within(screen.getByTestId("sm-details-panel")).getByRole("button", {
+        name: "Close details",
+      }),
+      { key: "Escape" }
+    );
+    expect(screen.queryByTestId("sm-details-panel")).toBeNull();
 
     open();
     fireEvent.click(screen.getByRole("button", { name: "Close details" }));
@@ -512,11 +523,65 @@ describe("ServiceMapView (shop20)", () => {
     open();
     const input = container.querySelector<HTMLInputElement>(".sm-find input")!;
     input.focus();
+    fireEvent.change(input, { target: { value: "cat" } });
+    expect(screen.getByRole("listbox")).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.getByTestId("sm-details-panel")).toBeTruthy();
+    // With the list closed, Escape in the box still leaves the details.
     fireEvent.keyDown(input, { key: "Escape" });
     expect(screen.getByTestId("sm-details-panel")).toBeTruthy();
-    // Other keys do nothing.
-    fireEvent.keyDown(document.body, { key: "a" });
+    // Other keys do nothing, and an Escape outside the map is not its own.
+    fireEvent.keyDown(card(), { key: "a" });
     expect(screen.getByTestId("sm-details-panel")).toBeTruthy();
+    expect(fireEvent.keyDown(document.body, { key: "Escape" })).toBe(true);
+    expect(screen.getByTestId("sm-details-panel")).toBeTruthy();
+  });
+
+  it("one Escape with the legend's help open closes only the help", async () => {
+    render(<ServiceMapView snapshot={shopFrame1()} />);
+    await act(async () => {});
+    fireEvent.click(screen.getByTestId("sm-node-api-gateway"));
+    const toggle = screen.getByTestId("sm-details-toggle");
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("sm-details")).toBeTruthy();
+
+    fireEvent.keyDown(toggle, { key: "Escape" });
+    expect(screen.queryByTestId("sm-details")).toBeNull();
+    expect(screen.getByTestId("sm-details-panel")).toBeTruthy();
+
+    // The same holds with the focus on a card.
+    fireEvent.click(toggle);
+    fireEvent.keyDown(screen.getByTestId("sm-node-api-gateway"), {
+      key: "Escape",
+    });
+    expect(screen.queryByTestId("sm-details")).toBeNull();
+    expect(screen.getByTestId("sm-details-panel")).toBeTruthy();
+
+    // The next Escape closes the details.
+    fireEvent.keyDown(screen.getByTestId("sm-node-api-gateway"), {
+      key: "Escape",
+    });
+    expect(screen.queryByTestId("sm-details-panel")).toBeNull();
+  });
+
+  it("with two maps on a page, Escape closes only the details of the map it was pressed in", async () => {
+    render(
+      <>
+        <ServiceMapView snapshot={shopFrame1()} initialSelectedId="catalog" />
+        <ServiceMapView snapshot={shopFrame1()} initialSelectedId="catalog" />
+      </>
+    );
+    await act(async () => {});
+    const [first, second] = screen.getAllByRole("region", {
+      name: "Service map",
+    });
+    expect(screen.getAllByTestId("sm-details-panel")).toHaveLength(2);
+    fireEvent.keyDown(within(first!).getByTestId("sm-node-catalog"), {
+      key: "Escape",
+    });
+    expect(within(first!).queryByTestId("sm-details-panel")).toBeNull();
+    expect(within(second!).getByTestId("sm-details-panel")).toBeTruthy();
   });
 
   it("clicking a neighbour row in the panel selects that node", async () => {
@@ -588,18 +653,85 @@ describe("ServiceMapView (shop20)", () => {
     );
     await act(async () => {});
     expect(screen.queryByTestId("sm-details-panel")).toBeNull();
+
+    // The node comes back: the details stay closed until it is selected.
+    rerender(<ServiceMapView snapshot={{ ...frame }} />);
+    await act(async () => {});
+    expect(screen.getByTestId("sm-node-catalog")).toBeTruthy();
+    expect(screen.queryByTestId("sm-details-panel")).toBeNull();
+    expect(
+      screen.getByTestId("sm-node-catalog").getAttribute("aria-pressed")
+    ).toBe("false");
   });
 
-  it("Ctrl+K and ⌘K focus the Find box from anywhere", async () => {
-    const { container } = render(<ServiceMapView snapshot={shopFrame1()} />);
+  it("keeps the initial selection until the first snapshot arrives", async () => {
+    const { rerender } = render(
+      <ServiceMapView snapshot={null} initialSelectedId="catalog" />
+    );
     await act(async () => {});
-    const input = container.querySelector<HTMLInputElement>(".sm-find input")!;
-    expect(document.activeElement).not.toBe(input);
-    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
-    expect(document.activeElement).toBe(input);
-    input.blur();
-    fireEvent.keyDown(document.body, { key: "K", metaKey: true });
-    expect(document.activeElement).toBe(input);
+    expect(screen.queryByTestId("sm-details-panel")).toBeNull();
+    rerender(
+      <ServiceMapView snapshot={shopFrame1()} initialSelectedId="catalog" />
+    );
+    await act(async () => {});
+    expect(
+      screen.getByTestId("sm-details-panel").getAttribute("aria-label")
+    ).toBe("Details of catalog");
+  });
+
+  it("Ctrl+K (⌘K on Apple devices) focuses the Find box from anywhere", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get");
+    try {
+      platform.mockReturnValue("Win32");
+      const { container, unmount } = render(
+        <ServiceMapView snapshot={shopFrame1()} />
+      );
+      await act(async () => {});
+      let input = container.querySelector<HTMLInputElement>(".sm-find input")!;
+      expect(document.activeElement).not.toBe(input);
+      fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+      expect(document.activeElement).toBe(input);
+      unmount();
+
+      platform.mockReturnValue("MacIntel");
+      const mac = render(<ServiceMapView snapshot={shopFrame1()} />);
+      await act(async () => {});
+      input = mac.container.querySelector<HTMLInputElement>(".sm-find input")!;
+      fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+      expect(document.activeElement).not.toBe(input);
+      fireEvent.keyDown(document.body, { key: "K", metaKey: true });
+      expect(document.activeElement).toBe(input);
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("with two maps on a page, the shortcut focuses the first one's Find box only", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get");
+    platform.mockReturnValue("Win32");
+    try {
+      render(
+        <>
+          <ServiceMapView snapshot={shopFrame1()} />
+          <ServiceMapView snapshot={shopFrame1()} />
+        </>
+      );
+      await act(async () => {});
+      const [first, second] = [
+        ...document.querySelectorAll<HTMLInputElement>(".sm-find input"),
+      ];
+      const focus = vi.spyOn(HTMLElement.prototype, "focus");
+      try {
+        fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+        expect(document.activeElement).toBe(first);
+        expect(focus.mock.contexts).toEqual([first]);
+        expect(second).toBeTruthy();
+      } finally {
+        focus.mockRestore();
+      }
+    } finally {
+      platform.mockRestore();
+    }
   });
 
   it("the details panel loads the selected service's extras and shows them", async () => {

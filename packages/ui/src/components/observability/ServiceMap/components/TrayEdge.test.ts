@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { TRAY_COL, TRAY_ROW } from "../layout/constants.js";
+import type { Point } from "../layout/layout-d.js";
 import { CARD_HEIGHT, CARD_WIDTH } from "./edge-style.js";
+import { mapEdgePath } from "./MapEdge.js";
+import { insideCard, samplePath } from "../test-utils/path-sample.js";
 import { needsTrayRoute } from "./ServiceMapCanvas.js";
 import {
   TRAY_DIP_MAX,
   TRAY_DIP_MIN,
   TRAY_DIP_STEP,
-  trayEdgeGeometry,
   trayEdgePath,
 } from "./TrayEdge.js";
 
@@ -81,15 +83,73 @@ describe("trayEdgePath", () => {
     expect(up[7]).toBe(CARD_HEIGHT / 2); // callee's bottom edge
   });
 
-  it("puts the label at the middle of the detour, clear of the cards", () => {
-    // Same row: at the bottom of the dip, halfway between the two ends.
-    const under = trayEdgeGeometry({ x: 0, y: 0 }, { x: 2 * TRAY_COL, y: 0 });
-    expect(under.labelX).toBe(TRAY_COL);
-    expect(under.labelY).toBeCloseTo(CARD_HEIGHT / 2 + dipOf(under.path), 1);
-    expect(under.labelY).toBeGreaterThan(CARD_HEIGHT / 2);
-    // Other rows: in the gap between the rows.
-    const down = trayEdgeGeometry({ x: 0, y: 0 }, { x: TRAY_COL, y: TRAY_ROW });
-    expect(down.labelX).toBe(TRAY_COL / 2);
-    expect(down.labelY).toBe(TRAY_ROW / 2);
+  it("rows further apart: around the cards of the rows between, never through them", () => {
+    // Hub plus 9 unconnected services, 4 slots per row: t0 calls t8, two
+    // rows down in the same slot. The middle row's card is t4.
+    const t0 = { x: -4, y: 174 };
+    const t4 = { x: -4, y: 174 + TRAY_ROW };
+    const t8 = { x: -4, y: 174 + 2 * TRAY_ROW };
+    const pts = samplePath(trayEdgePath(t0, t8), 1);
+    expect(pts.some((p) => insideCard(p, t4))).toBe(false);
+    // From the caller's bottom edge into the callee's top edge.
+    expect(pts[0]).toEqual({ x: t0.x, y: t0.y + CARD_HEIGHT / 2 });
+    expect(pts.at(-1)).toEqual({ x: t8.x, y: t8.y - CARD_HEIGHT / 2 });
+    // Up: from the top edge into the bottom edge.
+    const back = samplePath(trayEdgePath(t8, t0), 1);
+    expect(back[0]).toEqual({ x: t8.x, y: t8.y - CARD_HEIGHT / 2 });
+    expect(back.at(-1)).toEqual({ x: t0.x, y: t0.y + CARD_HEIGHT / 2 });
+    expect(back.some((p) => insideCard(p, t4))).toBe(false);
+  });
+
+  it("hops from one caller to one row but different slots part before the callees", () => {
+    const from = { x: 0, y: 0 };
+    const near = trayEdgePath(from, { x: TRAY_COL, y: 2 * TRAY_ROW });
+    const far = trayEdgePath(from, { x: 3 * TRAY_COL, y: 2 * TRAY_ROW });
+    // The line between the slots (the 4th corner) is not shared.
+    expect(nums(near)[8]).not.toBe(nums(far)[8]);
+  });
+});
+
+describe("tray edges between any two tray cards", () => {
+  /** A tray of 4 slots × 4 rows, centred anywhere (the tray moves as a block). */
+  const PER_ROW = 4;
+  const ROWS = 4;
+  const origin = { x: -382, y: 503 };
+  const cards: Point[] = [];
+  for (let r = 0; r < ROWS; r++) {
+    for (let s = 0; s < PER_ROW; s++) {
+      cards.push({ x: origin.x + s * TRAY_COL, y: origin.y + r * TRAY_ROW });
+    }
+  }
+
+  it("never enter a card, whatever the rows, slots or direction", () => {
+    let pairs = 0;
+    const kinds = new Set<string>();
+    for (const a of cards) {
+      for (const b of cards) {
+        if (a === b) continue;
+        pairs++;
+        // What the canvas draws: around, or the usual curve to the next slot.
+        const d = needsTrayRoute(a, b) ? trayEdgePath(a, b) : mapEdgePath(a, b);
+        const rows = Math.round(Math.abs(b.y - a.y) / TRAY_ROW);
+        const slots = Math.round((b.x - a.x) / TRAY_COL);
+        kinds.add(`${rows}:${Math.sign(slots)}:${Math.sign(b.y - a.y)}`);
+        const bad = samplePath(d, 1).find((p) =>
+          cards.some((c) => insideCard(p, c))
+        );
+        expect(bad, `${JSON.stringify(a)} → ${JSON.stringify(b)}: ${d}`).toBe(
+          undefined
+        );
+        expect(d).not.toMatch(/NaN|Infinity/);
+      }
+    }
+    expect(pairs).toBe(cards.length * (cards.length - 1));
+    // Rows 0 to 3 apart, same slot and both sides, up and down.
+    for (const rows of [2, 3]) {
+      for (const side of [-1, 0, 1]) {
+        for (const dir of [-1, 1])
+          expect(kinds).toContain(`${rows}:${side}:${dir}`);
+      }
+    }
   });
 });

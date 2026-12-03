@@ -9,10 +9,20 @@
  * than usual average, and a node with no recent calls.
  */
 import { useEffect, useId, useRef, useState } from "react";
-import { FAILING_ERROR_RATE, FAILING_MIN_ERRORS } from "../engine/config.js";
+import {
+  FAILING_ERROR_RATE,
+  FAILING_MIN_ERRORS,
+  M_MS,
+  SLOW_MIN_DELTA_MS,
+  SLOW_RATIO,
+} from "../engine/config.js";
 import type { ServiceMapSnapshot } from "../engine/types.js";
-import { cardText } from "./card-text.js";
-import { COLOR } from "./edge-style.js";
+import { cardText, RECENT } from "./card-text.js";
+import {
+  COLOR,
+  EDGE_FAILING_MIN_ERRORS,
+  EDGE_FAILING_RATE,
+} from "./edge-style.js";
 import { HelpIcon } from "./icons.js";
 import { detailLines } from "./ServiceMapHeader.js";
 
@@ -38,12 +48,18 @@ export function legendContent(s: ServiceMapSnapshot): LegendContent {
   return { slow, quiet };
 }
 
-const PERCENT = `${Math.round(FAILING_ERROR_RATE * 100)}%`;
+const percent = (rate: number) => `${Math.round(rate * 100)}%`;
+/** Every number below comes from the constants the map itself uses. */
+const PERCENT = percent(FAILING_ERROR_RATE);
+const MIN_FAILED = FAILING_MIN_ERRORS;
+const EDGE_PERCENT = percent(EDGE_FAILING_RATE);
+const EDGE_MIN_FAILED = EDGE_FAILING_MIN_ERRORS;
+const WINDOW = `past ${Math.round(M_MS / 60_000)} min`;
 
 export const LEGEND_TEXT = {
   healthy: "Healthy",
-  failing: `Failing · ${PERCENT} or more of calls failed`,
-  warn: `Errors, but fewer than ${FAILING_MIN_ERRORS} calls`,
+  failing: `Failing · ${PERCENT} or more of calls failed, at least ${MIN_FAILED}`,
+  warn: `Errors, but fewer than ${MIN_FAILED} failed calls`,
   quiet: "No recent calls",
   slow: "Slower than usual",
   calls: "Calls · thicker = more",
@@ -57,21 +73,21 @@ export const HELP_SECTIONS: readonly {
   lines: readonly string[];
 }[] = [
   {
-    title: "Cards · last 10 min",
+    title: `Cards · ${RECENT}`,
     lines: [
       "REQ: requests a service received per minute (its server and consumer spans). CALLS: for a database, queue or external API, the calls services made to it; for a service that receives no requests, the calls it made.",
-      "AVG: average response time of those requests or calls. It turns amber when it is at least 1.5 times the usual average of the past 60 min.",
+      `AVG: average response time of those requests or calls. It turns amber when it is at least ${SLOW_RATIO} times the usual average of the ${WINDOW}, and at least ${SLOW_MIN_DELTA_MS} ms slower.`,
       "ERRORS: share of those requests or calls that failed.",
-      `Red dot: ${PERCENT} or more failed, and at least ${FAILING_MIN_ERRORS} calls. Amber dot: ${PERCENT} or more failed, but fewer than ${FAILING_MIN_ERRORS} calls. Grey dot: no calls in the last 10 min.`,
+      `Red dot: ${PERCENT} or more failed, and at least ${MIN_FAILED} failed calls. Amber dot: ${PERCENT} or more failed, but fewer than ${MIN_FAILED} failed calls. Grey dot: no calls in the ${RECENT}.`,
     ],
   },
   {
-    title: "Lines · past 60 min",
+    title: `Lines · ${WINDOW}`,
     lines: [
       "A line shows who calls whom; the arrow points at the service that is called. A thicker line carries more calls.",
       "Select a card to see the numbers of each of its connections: the calls, their average response time and the share that failed.",
       "A solid line is counted from traces that pass through both services. A dashed line is inferred from the caller's outgoing spans (database, queue and external API calls).",
-      "A line is red when its calls fail or the service it points to is failing, amber for a few failures.",
+      `A line is red when ${EDGE_PERCENT} or more of its calls failed and at least ${EDGE_MIN_FAILED} failed, or when the card it points to is red. It is amber when ${EDGE_PERCENT} or more failed but fewer than ${EDGE_MIN_FAILED}, or when the card it points to is amber. Otherwise it is grey.`,
     ],
   },
 ];
@@ -95,17 +111,26 @@ function HelpToggle({ snapshot }: { snapshot?: ServiceMapSnapshot | null }) {
   const root = useRef<HTMLLIElement>(null);
   useEffect(() => {
     if (!open) return;
+    // Escape closes the panel first. The listener runs in the capture phase,
+    // before the map's own key handling; marking an Escape pressed inside
+    // this map as used keeps it from also closing the details beside it.
+    // Pressed elsewhere on the page, it closes the panel and goes on as usual.
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      setOpen(false);
+      const map = root.current?.closest(".sm-root") ?? root.current;
+      if (map && e.target instanceof Node && map.contains(e.target)) {
+        e.preventDefault();
+      }
     };
     const onDown = (e: MouseEvent) => {
       if (root.current && !root.current.contains(e.target as Node))
         setOpen(false);
     };
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     document.addEventListener("mousedown", onDown);
     return () => {
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
       document.removeEventListener("mousedown", onDown);
     };
   }, [open]);

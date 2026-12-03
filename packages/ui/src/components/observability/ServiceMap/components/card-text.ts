@@ -89,7 +89,8 @@ function defaultBasis(kind: NodeKind): LatencyBasis {
  * - at least 5 % failed, but fewer than 3 calls → `warn`, errors amber
  * - otherwise `ok`; errors are plain, or greyed at 0 %
  *
- * `slow` is set when the recent average is clearly above the usual one.
+ * `slow` is set when the recent average is clearly above the usual one,
+ * whatever the status: a failing node can be slow too.
  */
 export function cardText(
   latency: NodeLatency | null,
@@ -135,7 +136,7 @@ export function cardText(
   const rate = formatRate(latency.currentCallsPerSec);
   return {
     status,
-    slow: health === "slow",
+    slow: latency.slow,
     rate: {
       label: RATE_LABEL[basis],
       value: rate,

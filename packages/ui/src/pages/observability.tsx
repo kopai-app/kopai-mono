@@ -1013,8 +1013,9 @@ function openServiceTraces(service: string) {
 }
 
 /**
- * A card's error bar clicked on the map: the service's traces with a failed
- * span, over the map's window, as `?service=<name>&status=error&lookback=1h`.
+ * "Failing traces" clicked in the map's details panel: the service's traces
+ * with a failed span, over the map's window, as
+ * `?service=<name>&status=error&lookback=1h`.
  */
 function openServiceErrorTraces(service: string) {
   pushURLState({

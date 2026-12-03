@@ -74,10 +74,11 @@ export interface ParsedSeed {
 }
 
 /**
- * Health of a node from its latency series: `slow` when the recent average
- * is well above the usual one, `failing` when at least 5 % and at least 3 of
- * the recent calls error, `idle`
- * when there were no recent calls, `ok` otherwise.
+ * Health of a node from its latency series (the card's dot): `failing` when
+ * at least 5 % and at least 3 of the recent calls error, else `slow` when
+ * the recent average is well above the usual one, `idle` when there were no
+ * recent calls, `ok` otherwise. A failing node can also be slow: see
+ * `NodeLatency.slow`.
  */
 export type NodeHealth = "ok" | "slow" | "failing" | "idle";
 
@@ -117,6 +118,11 @@ export interface NodeLatency {
   currentCallsPerSec: number;
   /** Failed calls in the recent buckets (whole number). */
   currentErrors: number;
+  /**
+   * Recent calls take clearly longer than usual (at least 1.5× and 25 ms
+   * more), whatever the health: also true on a failing node.
+   */
+  slow: boolean;
   health: NodeHealth;
 }
 
@@ -164,6 +170,11 @@ export interface Diagnostics {
   nodeCapHit: boolean;
   edgesDropped: number;
   seedTruncated: boolean;
+  /**
+   * The last latency answer hit its row limit: the oldest buckets of some
+   * nodes are missing, so their usual level may be missing or off.
+   */
+  latencyTruncated: boolean;
 }
 
 export interface Coverage {

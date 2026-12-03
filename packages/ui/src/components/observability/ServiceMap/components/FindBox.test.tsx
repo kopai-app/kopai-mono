@@ -9,6 +9,7 @@ import {
   FindBox,
   findMatches,
   findShortcutText,
+  isFindShortcut,
   type FindItem,
 } from "./FindBox.js";
 
@@ -194,18 +195,28 @@ describe("FindBox", () => {
       platform("Linux x86_64");
       expect(findShortcutText()).toBe("Ctrl K");
 
-      const { container } = render(<FindBox items={[]} onFind={() => {}} />);
+      const { container, unmount } = render(
+        <FindBox items={[]} onFind={() => {}} />
+      );
       expect(container.querySelector("kbd")!.textContent).toBe("Ctrl K");
+      expect(
+        screen.getByRole("combobox").getAttribute("aria-keyshortcuts")
+      ).toBe("Control+K");
       fireEvent.change(screen.getByRole("combobox"), {
         target: { value: "x" },
       });
       expect(container.querySelector("kbd")).toBeNull();
+      unmount();
+
+      platform("MacIntel");
+      render(<FindBox items={[]} onFind={() => {}} />);
       expect(
         screen.getByRole("combobox").getAttribute("aria-keyshortcuts")
-      ).toBe("Meta+K Control+K");
+      ).toBe("Meta+K");
     });
 
-    it("Ctrl+K and ⌘K focus the box from anywhere on the page and select what is in it", () => {
+    it("Ctrl+K focuses the box from anywhere on the page and selects what is in it; ⌘K does not", () => {
+      platform("Win32");
       render(
         <>
           <button type="button">elsewhere</button>
@@ -219,24 +230,44 @@ describe("FindBox", () => {
       expect(document.activeElement).toBe(other);
 
       // fireEvent returns false when the handler called preventDefault.
+      expect(fireEvent.keyDown(other, { key: "K", metaKey: true })).toBe(true);
+      expect(document.activeElement).toBe(other);
       expect(fireEvent.keyDown(other, { key: "k", ctrlKey: true })).toBe(false);
       expect(document.activeElement).toBe(input);
       expect(input.selectionStart).toBe(0);
       expect(input.selectionEnd).toBe(4);
+    });
 
-      other.focus();
-      expect(fireEvent.keyDown(other, { key: "K", metaKey: true })).toBe(false);
+    it("on Apple devices ⌘K focuses the box and Ctrl+K is left to the text field", () => {
+      platform("MacIntel");
+      render(
+        <>
+          <input aria-label="notes" />
+          <FindBox items={[]} onFind={() => {}} />
+        </>
+      );
+      const input = screen.getByRole("combobox");
+      const notes = screen.getByRole("textbox", { name: "notes" });
+      notes.focus();
+      expect(fireEvent.keyDown(notes, { key: "k", ctrlKey: true })).toBe(true);
+      expect(document.activeElement).toBe(notes);
+      expect(
+        fireEvent.keyDown(notes, { key: "k", ctrlKey: true, metaKey: true })
+      ).toBe(true);
+      expect(document.activeElement).toBe(notes);
+      expect(fireEvent.keyDown(notes, { key: "K", metaKey: true })).toBe(false);
       expect(document.activeElement).toBe(input);
     });
 
     it("ignores K without Ctrl or ⌘, and with Alt or Shift added", () => {
+      platform("Win32");
       render(<FindBox items={[]} onFind={() => {}} />);
       const input = screen.getByRole("combobox");
       for (const mods of [
         {},
         { shiftKey: true },
         { ctrlKey: true, shiftKey: true },
-        { metaKey: true, altKey: true },
+        { ctrlKey: true, altKey: true },
       ]) {
         expect(fireEvent.keyDown(document.body, { key: "k", ...mods })).toBe(
           true
@@ -246,6 +277,73 @@ describe("FindBox", () => {
       // Ctrl with another key does nothing either.
       fireEvent.keyDown(document.body, { key: "j", ctrlKey: true });
       expect(document.activeElement).not.toBe(input);
+    });
+
+    it("leaves a shortcut the page already used, and a key event without a key", () => {
+      platform("Win32");
+      const error = vi.spyOn(console, "error");
+      render(<FindBox items={[]} onFind={() => {}} />);
+      const input = screen.getByRole("combobox");
+      const used = (e: KeyboardEvent) => e.preventDefault();
+      window.addEventListener("keydown", used, true);
+      try {
+        fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+      } finally {
+        window.removeEventListener("keydown", used, true);
+      }
+      expect(document.activeElement).not.toBe(input);
+
+      // Autofill sends keydown events with no key at all.
+      const bare = new Event("keydown", { bubbles: true, cancelable: true });
+      expect(isFindShortcut(bare as KeyboardEvent)).toBe(false);
+      expect(document.body.dispatchEvent(bare)).toBe(true);
+      expect(error).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+      expect(document.activeElement).toBe(input);
+    });
+
+    it("with several boxes, only the first visible one in page order takes it", () => {
+      platform("Win32");
+      // Mounted first, but placed last on the page.
+      const later = document.body.appendChild(document.createElement("div"));
+      render(<FindBox items={[]} onFind={() => {}} />, { container: later });
+      const earlier = document.body.insertBefore(
+        document.createElement("div"),
+        later
+      );
+      const first = render(<FindBox items={[]} onFind={() => {}} />, {
+        container: earlier,
+      });
+      const [a, b] = screen.getAllByRole("combobox");
+      expect(earlier.contains(a!)).toBe(true);
+      expect(later.contains(b!)).toBe(true);
+      const focus = vi.spyOn(HTMLElement.prototype, "focus");
+
+      expect(
+        fireEvent.keyDown(document.body, { key: "k", ctrlKey: true })
+      ).toBe(false);
+      expect(document.activeElement).toBe(a);
+      expect(focus).toHaveBeenCalledTimes(1);
+
+      // A hidden map (a closed tab, a collapsed tile) never takes it.
+      a!.blur();
+      earlier.style.display = "none";
+      fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+      expect(document.activeElement).toBe(b);
+      expect(focus).toHaveBeenCalledTimes(2);
+
+      // Nothing visible: the key is left alone.
+      b!.blur();
+      later.style.visibility = "hidden";
+      expect(
+        fireEvent.keyDown(document.body, { key: "k", ctrlKey: true })
+      ).toBe(true);
+      expect(focus).toHaveBeenCalledTimes(2);
+
+      first.unmount();
+      earlier.remove();
+      later.remove();
     });
 
     it("stops listening when the box goes away", () => {

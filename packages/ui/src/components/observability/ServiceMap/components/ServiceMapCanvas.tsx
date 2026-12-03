@@ -27,7 +27,9 @@
  *   calls, response time and failed share of each connection are in the
  *   details panel of the node at either end.
  * - An edge between two tray cards goes around the cards between them
- *   (`TrayEdge`), so it never reads as a chain through them.
+ *   (`TrayEdge`), so it never reads as a chain through them. On the map, an
+ *   edge whose callee is not to the right of its caller is routed through
+ *   the gaps between the cards (`MapEdge`), so no card hides it.
  * - Service nodes carry their size and handles, so React Flow never has to
  *   measure them again when the node objects are rebuilt (every snapshot and
  *   tween frame): they stay visible and their edges stay drawn.
@@ -87,6 +89,7 @@ import {
 } from "./edge-style.js";
 import { FindBox, type FindItem } from "./FindBox.js";
 import { MinusIcon, PlusIcon } from "./icons.js";
+import { MapEdge, mapEdgeFans } from "./MapEdge.js";
 import {
   NodeSelectContext,
   ServiceNode,
@@ -108,7 +111,7 @@ const nodeTypes: NodeTypes = {
   trayBand: TrayBandNode,
 };
 
-const edgeTypes: EdgeTypes = { tray: TrayEdge };
+const edgeTypes: EdgeTypes = { tray: TrayEdge, map: MapEdge };
 
 const selectZoomPercent = (s: ReactFlowState) =>
   Math.round(s.transform[2] * 100);
@@ -289,8 +292,9 @@ export function needsTrayRoute(source: Point, target: Point): boolean {
 }
 
 /**
- * For every node, the service whose failed traces its error bar opens: the
- * node itself for a service; for a database, queue or external API the
+ * For every node, the service whose failed traces the details panel's
+ * "Failing traces" button opens: the node itself for a service; for a
+ * database, queue or external API the
  * service connected to it with the most calls (ties by name), because the
  * failed calls are that service's spans.
  */
@@ -614,65 +618,73 @@ function CanvasInner({
 
   const zoomPercent = useStore(selectZoomPercent);
 
-  const edges = useMemo<Edge[]>(
-    () =>
-      renderableEdges(snapshot, target).map((e) => {
-        const tone = edgeTone(e, statusOf.get(e.target) ?? null);
-        // Out of focus: not an edge of the selected node, or neither end
-        // matches the filter.
-        const dimmed = hasSelection
-          ? e.source !== selectedId && e.target !== selectedId
-          : !!focus && !focus.has(e.source) && !focus.has(e.target);
-        const v = edgeVisual(e, tone, dimmed);
-        const a = target.get(e.source);
-        const b = target.get(e.target);
-        const around =
-          trayIds.has(e.source) &&
-          trayIds.has(e.target) &&
-          !!a &&
-          !!b &&
-          needsTrayRoute(a, b);
-        // The numbers are read out only: the line itself carries none.
-        const numbers = e.active ? edgeLabel(e) : null;
-        return {
-          id: e.id,
-          source: e.source,
-          target: e.target,
-          ...(around ? { type: "tray" } : {}),
-          className: [
-            "sm-edge",
-            `sm-edge-${tone}`,
-            e.active ? "" : "sm-edge-dim",
-            dimmed ? "sm-edge-out-of-focus" : "",
-            e.virtual ? "sm-edge-virtual" : "",
-          ]
-            .filter(Boolean)
-            .join(" "),
-          style: {
-            stroke: EDGE_TONE_COLOR[tone],
-            strokeWidth: v.strokeWidth,
-            strokeLinecap: "round",
-            opacity: v.opacity,
-            strokeDasharray: v.strokeDasharray,
-          },
-          // The arrowhead says who calls whom.
-          markerEnd: `${flowId}-arrow-${tone}`,
-          focusable: false,
-          selectable: false,
-          ariaLabel: `${e.source} to ${e.target}: ${e.calls.toLocaleString("en-US")} calls in the past 60 min${numbers?.errors ? `, ${numbers.errors} failed` : ""}`,
-        };
-      }),
-    [
-      snapshot,
-      target,
-      selectedId,
-      hasSelection,
-      focus,
-      statusOf,
-      trayIds,
-      flowId,
-    ]
-  );
+  const edges = useMemo<Edge[]>(() => {
+    const shownEdges = renderableEdges(snapshot, target);
+    const mapOnly = shownEdges.filter(
+      (e) => !trayIds.has(e.source) && !trayIds.has(e.target)
+    );
+    const fans = mapEdgeFans(mapOnly, target);
+    return shownEdges.map((e) => {
+      const tone = edgeTone(e, statusOf.get(e.target) ?? null);
+      // Out of focus: not an edge of the selected node, or neither end
+      // matches the filter.
+      const dimmed = hasSelection
+        ? e.source !== selectedId && e.target !== selectedId
+        : !!focus && !focus.has(e.source) && !focus.has(e.target);
+      const v = edgeVisual(e, tone, dimmed);
+      const a = target.get(e.source);
+      const b = target.get(e.target);
+      const around =
+        trayIds.has(e.source) &&
+        trayIds.has(e.target) &&
+        !!a &&
+        !!b &&
+        needsTrayRoute(a, b);
+      // The numbers are read out only: the line itself carries none.
+      const numbers = e.active ? edgeLabel(e) : null;
+      const fan = fans.get(e.id);
+      return {
+        id: e.id,
+        source: e.source,
+        target: e.target,
+        // A tray edge that must go around; any other edge picks its own
+        // route each frame from where its two cards are drawn.
+        ...(around
+          ? { type: "tray" }
+          : { type: "map", ...(fan ? { data: { fan } } : {}) }),
+        className: [
+          "sm-edge",
+          `sm-edge-${tone}`,
+          e.active ? "" : "sm-edge-dim",
+          dimmed ? "sm-edge-out-of-focus" : "",
+          e.virtual ? "sm-edge-virtual" : "",
+        ]
+          .filter(Boolean)
+          .join(" "),
+        style: {
+          stroke: EDGE_TONE_COLOR[tone],
+          strokeWidth: v.strokeWidth,
+          strokeLinecap: "round",
+          opacity: v.opacity,
+          strokeDasharray: v.strokeDasharray,
+        },
+        // The arrowhead says who calls whom.
+        markerEnd: `${flowId}-arrow-${tone}`,
+        focusable: false,
+        selectable: false,
+        ariaLabel: `${e.source} to ${e.target}: ${e.calls.toLocaleString("en-US")} calls in the past 60 min${numbers?.errors ? `, ${numbers.errors} failed` : ""}`,
+      };
+    });
+  }, [
+    snapshot,
+    target,
+    selectedId,
+    hasSelection,
+    focus,
+    statusOf,
+    trayIds,
+    flowId,
+  ]);
 
   const findItems = useMemo<FindItem[]>(
     () =>

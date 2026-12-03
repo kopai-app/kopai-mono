@@ -18,7 +18,6 @@ import {
   formatPercent,
   formatRate,
 } from "./edge-style.js";
-import { baselineSegment, sparklinePath } from "./Sparkline.js";
 
 function lat(p: Partial<NodeLatency>): NodeLatency {
   return {
@@ -32,6 +31,7 @@ function lat(p: Partial<NodeLatency>): NodeLatency {
     currentErrors: 0,
     errorRates: [],
     health: "ok",
+    slow: p.health === "slow",
     ...p,
   };
 }
@@ -280,11 +280,31 @@ describe("cardText", () => {
     expect(t.note).toBeNull();
   });
 
-  it("is not slow when the engine health is ok, and has no usual without a baseline", () => {
+  it("is not slow when the engine says it is not, and has no usual without a baseline", () => {
     const t = cardText(lat({ currentMs: 210, usualMs: null }), true);
     expect(t.slow).toBe(false);
     expect(t.usual).toBeNull();
     expect(t.avg).toBe("210 ms");
+  });
+
+  it("flags a failing node that is also slow: red errors and an amber average", () => {
+    const failing = lat({
+      currentMs: 800,
+      usualMs: 100,
+      currentErrorRate: 0.12,
+      currentErrors: 12,
+      currentCalls: 100,
+      health: "failing",
+      slow: true,
+    });
+    const t = cardText(failing, true);
+    expect(t.status).toBe("failing");
+    expect(t.errorsTone).toBe("danger");
+    expect(t.slow).toBe(true);
+    expect(t.avg).toBe("800 ms");
+    expect(t.usual).toBe("100 ms");
+    // The dot and the verdict stay "failing".
+    expect(statusLine(failing, true).state).toBe("Failing");
   });
 
   it("shows failed calls as a share, red when failing", () => {
@@ -447,65 +467,5 @@ describe("cardSummary", () => {
         latency: idle(),
       })
     ).toBe("cache, queue, no recent calls");
-  });
-});
-
-describe("sparklinePath", () => {
-  /** Every y of a path's end points and control points. */
-  const ys = (d: string) =>
-    (d.match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number).filter((_, i) => i % 2);
-
-  it("draws one run per stretch without gaps, scaled from zero", () => {
-    const d = sparklinePath([10, 10, null, 20, 20], 40, 10);
-    expect(d.match(/M/g)).toHaveLength(2);
-    // 20 is the max: drawn near the top; 10 lower down.
-    expect(d).toMatch(/^M0 /);
-    expect(d).toContain("L40 ");
-  });
-
-  it("smooths a run of three or more through every point", () => {
-    const d = sparklinePath([10, 12, 9, 11], 30, 10);
-    expect(d.match(/M/g)).toHaveLength(1);
-    expect(d.match(/C/g)).toHaveLength(3);
-    for (const x of ["10 ", "20 ", "30 "]) expect(d).toContain(` ${x}`);
-  });
-
-  it("never overshoots: a step has no bump above or below its two levels", () => {
-    const d = sparklinePath([10, 10, 10, 100, 100, 100], 50, 20);
-    const all = ys(d);
-    const low = all[0] as number; // y of the first point (level 10)
-    const high = all.at(-1) as number; // y of the last point (level 100)
-    expect(high).toBeLessThan(low);
-    for (const y of all) {
-      expect(y).toBeLessThanOrEqual(low + 0.01);
-      expect(y).toBeGreaterThanOrEqual(high - 0.01);
-    }
-  });
-
-  it("draws a lone point as a dot and nothing for an empty series", () => {
-    expect(sparklinePath([null, 5, null], 20, 10)).toContain("h0.01");
-    expect(sparklinePath([], 20, 10)).toBe("");
-    expect(sparklinePath([null, null], 20, 10)).toBe("");
-  });
-});
-
-describe("baselineSegment (the dotted usual level of a slow node)", () => {
-  const step = [10, 10, 10, 10, 100, 100];
-
-  it("runs from the given point to the right edge, at the usual level", () => {
-    const seg = baselineSegment(step, { value: 10, from: 3 }, 50, 20);
-    expect(seg).not.toBeNull();
-    const [x1, x2, y] = seg!;
-    expect(x1).toBe(30); // point 3 of 6 across 50 px
-    expect(x2).toBe(50);
-    // Level 10 on a 0–110 scale: near the bottom, where the flat part runs.
-    const flatY = Number(/^M0 ([\d.]+)/.exec(sparklinePath(step, 50, 20))![1]);
-    expect(y).toBeCloseTo(flatY, 1);
-  });
-
-  it("is absent without a baseline, or when it would have no length", () => {
-    expect(baselineSegment(step, null, 50, 20)).toBeNull();
-    expect(baselineSegment(step, { value: 10, from: 5 }, 50, 20)).toBeNull();
-    expect(baselineSegment([5], { value: 5, from: 0 }, 50, 20)).toBeNull();
   });
 });

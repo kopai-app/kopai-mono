@@ -1,11 +1,13 @@
 import { describe, it, expect } from "vitest";
+import { kopaiQuery, kopaiQueryCompiler } from "@kopai/core";
 import {
   buildLatencyQueries,
+  latencyTruncated,
   parseLatency,
   summarizeLatency,
   type LatencySeries,
 } from "./latency.js";
-import { LATENCY_BUCKET_MS, M_MS, SEED_LIMIT } from "./config.js";
+import { LATENCY_BUCKET_MS, LATENCY_LIMIT, M_MS } from "./config.js";
 import { seedPeerRow } from "./test-utils.js";
 
 const B = LATENCY_BUCKET_MS;
@@ -35,19 +37,31 @@ function svcRow(
 
 describe("buildLatencyQueries", () => {
   const q = buildLatencyQueries(NOW);
-  it("services: service.name + SpanKind, 3 measures, 5m time series", () => {
+  it("both queries validate against the core zod schema and compiler", () => {
+    for (const body of [q.services, q.virtual]) {
+      const parsed = kopaiQuery.TraceAggregateQuerySchema.parse(body);
+      expect(() => kopaiQueryCompiler.validateKopaiQuery(parsed)).not.toThrow();
+    }
+  });
+
+  it("services: service.name + SpanKind, 5m time series, newest bucket first", () => {
     expect(q.services.dimensions).toEqual(["service.name", "SpanKind"]);
     expect(q.services.filters).toBeUndefined();
     expect(q.services.measures).toEqual([
       { op: "COUNT", as: "calls" },
       { op: "AVG", column: "Duration", as: "avgNs" },
       { op: "ERROR_RATE", as: "errRate" },
+      { op: "MAX", column: "Timestamp", as: "lastStart" },
     ]);
     expect(q.services.output).toEqual({
       type: "timeSeries",
       granularity: "5m",
     });
-    expect(q.services.limit).toBe(SEED_LIMIT);
+    // A full answer loses the oldest buckets, not the recent ones.
+    expect(q.services.orderBy).toEqual([
+      { type: "measure", alias: "lastStart", direction: "desc" },
+    ]);
+    expect(q.services.limit).toBe(LATENCY_LIMIT);
     expect(q.services.timeDimension).toEqual({
       type: "absolute",
       startTime: new Date(NOW - M_MS).toISOString(),
@@ -62,6 +76,18 @@ describe("buildLatencyQueries", () => {
     expect(q.virtual.dimensions?.[0]).toBe("service.name");
     expect(q.virtual.measures).toEqual(q.services.measures);
     expect(q.virtual.output).toEqual({ type: "timeSeries", granularity: "5m" });
+    expect(q.virtual.orderBy).toEqual(q.services.orderBy);
+    expect(q.virtual.limit).toBe(LATENCY_LIMIT);
+  });
+});
+
+describe("latencyTruncated", () => {
+  const rows = (n: number) => Array.from({ length: n }, () => ({ calls: 1 }));
+  it("is true when either answer is full", () => {
+    expect(latencyTruncated(rows(3), rows(2))).toBe(false);
+    expect(latencyTruncated(rows(LATENCY_LIMIT - 1), rows(0))).toBe(false);
+    expect(latencyTruncated(rows(LATENCY_LIMIT), rows(0))).toBe(true);
+    expect(latencyTruncated(rows(0), rows(LATENCY_LIMIT))).toBe(true);
   });
 });
 
@@ -273,8 +299,30 @@ describe("summarizeLatency", () => {
     const run = (avg: number, base: number) =>
       summarizeLatency(series([...steady(10, base), [5, avg], [5, avg]]));
     expect(run(100, 50).health).toBe("slow");
+    expect(run(100, 50).slow).toBe(true);
     expect(run(70, 50).health).toBe("ok"); // < 1.5x
+    expect(run(70, 50).slow).toBe(false);
     expect(run(30, 10).health).toBe("ok"); // 3x but only +20 ms
     expect(run(35, 10).health).toBe("slow"); // +25 ms exactly
+  });
+
+  it("a failing node that is also slow: health says failing, slow stays true", () => {
+    const l = summarizeLatency(
+      series([...steady(10, 100), [50, 800, 0.12], [50, 800, 0.12]])
+    );
+    expect(l.health).toBe("failing");
+    expect(l.slow).toBe(true);
+    expect(l.currentMs).toBeCloseTo(800);
+    expect(l.usualMs).toBeCloseTo(100);
+  });
+
+  it("is never slow without recent calls or without a usual level", () => {
+    expect(summarizeLatency(series([...steady(10, 20), null, null])).slow).toBe(
+      false
+    );
+    expect(
+      summarizeLatency(series([[1, 10], [1, 10], null, [5, 500], [5, 500]]))
+        .slow
+    ).toBe(false);
   });
 });

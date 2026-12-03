@@ -3,7 +3,8 @@
  * Exact matches come first, then prefix matches, then substring matches
  * (label or id, case-insensitive). Choosing a result calls `onFind` with the
  * node and its position; the canvas centres on it and selects it. ⌘K (Ctrl+K
- * elsewhere) moves the focus into the box from anywhere on the page.
+ * elsewhere) moves the focus into the box from anywhere on the page; with
+ * several maps on a page, only the first visible one takes it.
  */
 import {
   useEffect,
@@ -36,13 +37,71 @@ export interface FindBoxProps {
   width?: number;
 }
 
-/** The shortcut as shown in the box: "⌘K" on Apple devices, else "Ctrl K". */
-export function findShortcutText(): string {
+/** True on Mac, iPhone and iPad, where the shortcut is ⌘K instead of Ctrl+K. */
+function isApplePlatform(): boolean {
   const platform =
     typeof navigator === "undefined"
       ? ""
       : (navigator.platform ?? navigator.userAgent ?? "");
-  return /Mac|iPhone|iPad/i.test(platform) ? "⌘K" : "Ctrl K";
+  return /Mac|iPhone|iPad/i.test(platform);
+}
+
+/** The shortcut as shown in the box: "⌘K" on Apple devices, else "Ctrl K". */
+export function findShortcutText(): string {
+  return isApplePlatform() ? "⌘K" : "Ctrl K";
+}
+
+/** True for ⌘K on Apple devices and Ctrl+K elsewhere, with no other modifier. */
+export function isFindShortcut(e: globalThis.KeyboardEvent): boolean {
+  if (typeof e.key !== "string" || e.key.toLowerCase() !== "k") return false;
+  if (e.altKey || e.shiftKey) return false;
+  // On Apple devices Ctrl+K deletes to the end of the line in text fields.
+  return isApplePlatform() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+}
+
+/** True when the element is on the page and not hidden by CSS. */
+function isShown(el: HTMLElement): boolean {
+  if (!el.isConnected) return false;
+  if (typeof el.checkVisibility === "function") {
+    return el.checkVisibility({ visibilityProperty: true });
+  }
+  for (let n: HTMLElement | null = el; n; n = n.parentElement) {
+    if (getComputedStyle(n).display === "none") return false;
+  }
+  return getComputedStyle(el).visibility !== "hidden";
+}
+
+/**
+ * Every mounted Find box. One page-wide listener serves them all, so the
+ * shortcut focuses exactly one box: the first visible one in page order.
+ */
+const boxes = new Set<HTMLInputElement>();
+
+function onShortcut(e: globalThis.KeyboardEvent) {
+  if (e.defaultPrevented || !isFindShortcut(e)) return;
+  let first: HTMLInputElement | null = null;
+  for (const box of boxes) {
+    if (!isShown(box)) continue;
+    if (
+      !first ||
+      first.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_PRECEDING
+    ) {
+      first = box;
+    }
+  }
+  if (!first) return;
+  e.preventDefault();
+  first.focus();
+  first.select();
+}
+
+function addBox(box: HTMLInputElement): () => void {
+  if (boxes.size === 0) document.addEventListener("keydown", onShortcut);
+  boxes.add(box);
+  return () => {
+    boxes.delete(box);
+    if (boxes.size === 0) document.removeEventListener("keydown", onShortcut);
+  };
 }
 
 const KIND_LABEL: Record<NodeKind, string> = {
@@ -101,15 +160,8 @@ export function FindBox({
 
   // ⌘K / Ctrl+K from anywhere on the page.
   useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key.toLowerCase() !== "k" || !(e.metaKey || e.ctrlKey)) return;
-      if (e.altKey || e.shiftKey) return;
-      e.preventDefault();
-      inputRef.current?.focus();
-      inputRef.current?.select();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
+    const input = inputRef.current;
+    return input ? addBox(input) : undefined;
   }, []);
 
   const choose = (item: FindItem) => {
@@ -132,7 +184,9 @@ export function FindBox({
         e.preventDefault();
         choose(item);
       }
-    } else if (e.key === "Escape") {
+    } else if (e.key === "Escape" && expanded) {
+      // The key closed the list: nothing else in the map acts on it.
+      e.preventDefault();
       setOpen(false);
     }
   };
@@ -162,7 +216,7 @@ export function FindBox({
           aria-activedescendant={
             expanded && matches[current] ? `${listId}-${current}` : undefined
           }
-          aria-keyshortcuts="Meta+K Control+K"
+          aria-keyshortcuts={isApplePlatform() ? "Meta+K" : "Control+K"}
           placeholder="Find a service"
           autoComplete="off"
           spellCheck={false}

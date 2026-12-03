@@ -27,6 +27,28 @@ export const TRAY_ROW = 118;
 export const TRAY_GAP = 60;
 /** Height of the tray band's title strip, above the first tray row's cards. */
 export const TRAY_BAND_HEAD = 71;
+/**
+ * A routed edge (one whose callee is not to the right of its caller) runs
+ * this far from the card side it passes: the middle of the narrowest gap
+ * beside a card, the 40 px between two lanes of one column.
+ */
+export const ROUTE_CLEARANCE = 20;
+/** Corner radius of a routed edge. */
+export const ROUTE_CORNER = 8;
+/**
+ * Routed edges that leave (or enter) one card are spread this far apart,
+ * and at most this far either side of the middle of the gap, so they do
+ * not lie on top of each other.
+ */
+export const ROUTE_FAN_STEP = 5;
+export const ROUTE_FAN_MAX = 10;
+/**
+ * A callee one row above or below its caller, in the same column, is
+ * reached by a short line through the row gap, this far right of the card
+ * centres going down and this far left going up, so the two directions of
+ * one pair stay apart.
+ */
+export const ROUTE_HOP_OFFSET = 12;
 /** The tray always has at least this many slots per row. */
 export const TRAY_MIN_PER_ROW = 4;
 

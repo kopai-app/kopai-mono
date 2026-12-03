@@ -263,6 +263,37 @@ describe("<ServiceMap /> standalone", () => {
     expect(panel.queryByRole("button", { name: "Metrics" })).toBeNull();
   });
 
+  it("forgets the selection when the map switches to another source", async () => {
+    const a = dashboardClient() as unknown as KopaiClient;
+    const b = dashboardClient() as unknown as KopaiClient;
+    // A second map keeps b's session running, so its graph (with the same
+    // checkout service) is there the moment the first map switches to it.
+    const page = (first: KopaiClient) =>
+      createElement(
+        "div",
+        null,
+        createElement(ServiceMap, { client: first }),
+        createElement(ServiceMap, { client: b })
+      );
+    const { rerender } = render(page(a));
+    await waitFor(
+      () => expect(screen.getAllByTestId("sm-node-checkout")).toHaveLength(2),
+      WAIT
+    );
+    const firstMap = () =>
+      screen.getAllByRole("region", { name: "Service map" })[0]!;
+    fireEvent.click(within(firstMap()).getByTestId("sm-node-checkout"));
+    expect(within(firstMap()).getByTestId("sm-details-panel")).toBeTruthy();
+
+    rerender(page(b));
+    await waitFor(
+      () =>
+        expect(within(firstMap()).getByTestId("sm-node-checkout")).toBeTruthy(),
+      WAIT
+    );
+    expect(screen.queryByTestId("sm-details-panel")).toBeNull();
+  });
+
   it("lets two maps share one session without clashing ids", async () => {
     const client = dashboardClient();
     const { container } = render(

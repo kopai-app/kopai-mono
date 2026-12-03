@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { chooseHub, createGraphState, edgeId } from "./graph-state.js";
 import { createJoinBuffer } from "./join-buffer.js";
-import { EDGE_CAP, JOIN_CAP, NODE_CAP } from "./config.js";
+import { EDGE_CAP, JOIN_CAP, LATENCY_STALE_MS, NODE_CAP } from "./config.js";
 import type { ParsedSeed, Region, SpanTuple } from "./types.js";
 
 const MIN = 60_000;
@@ -415,5 +415,27 @@ describe("applyLatency", () => {
     const nodes = g.buildSnapshot(NOW).nodes;
     expect(nodes.find((n) => n.id === "a")?.latency?.points).toEqual([20]);
     expect(nodes.find((n) => n.id === "b")?.latency).toBeNull();
+  });
+
+  it("drops latency older than the staleness limit, until a newer one arrives", () => {
+    const g = createGraphState();
+    g.addServices(["a"]);
+    g.applyLatency(new Map([["a", [slot(1, 10)]]]), NOW);
+    const at = (ms: number) =>
+      g.buildSnapshot(ms).nodes.find((n) => n.id === "a")?.latency ?? null;
+    expect(at(NOW + LATENCY_STALE_MS)?.points).toEqual([10]);
+    expect(at(NOW + LATENCY_STALE_MS + 1)).toBeNull();
+    // A snapshot built at an earlier time (a paused view) still shows it.
+    expect(at(NOW + 1_000)?.points).toEqual([10]);
+    g.applyLatency(new Map([["a", [slot(1, 20)]]]), NOW + LATENCY_STALE_MS);
+    expect(at(NOW + LATENCY_STALE_MS + 1)?.points).toEqual([20]);
+  });
+
+  it("takes the staleness limit from its options", () => {
+    const g = createGraphState({ latencyStaleMs: 5_000 });
+    g.addServices(["a"]);
+    g.applyLatency(new Map([["a", [slot(1, 10)]]]), NOW);
+    expect(g.buildSnapshot(NOW + 5_000).nodes[0]?.latency).not.toBeNull();
+    expect(g.buildSnapshot(NOW + 5_001).nodes[0]?.latency).toBeNull();
   });
 });

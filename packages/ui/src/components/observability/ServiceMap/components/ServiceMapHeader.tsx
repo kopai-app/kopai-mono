@@ -32,10 +32,21 @@ export function agoText(ms: number): string {
   return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min`;
 }
 
+/** How many nodes are services (not databases, queues or external APIs). */
 function servicesText(s: ServiceMapSnapshot): string {
-  const count = s.nodes.length;
+  const count = s.nodes.filter((node) => node.kind === "service").length;
   return `${n(count)} ${count === 1 ? "service" : "services"}`;
 }
+
+/** The scan state in words, as the status line starts. */
+const STATE_TEXT = {
+  starting: "Looking for spans…",
+  scanning: "Reading older spans…",
+  probing: "Checking unconnected services…",
+  catchingUp: "Catching up",
+  live: "Live",
+  paused: "Paused while the tab is hidden",
+} as const;
 
 /**
  * The status line beside the title, as its pieces (joined with " · "):
@@ -55,18 +66,22 @@ export function statusParts(
   switch (state) {
     case "idle":
     case "seeding":
-      return keep(["Looking for spans…", services]);
+      return keep([STATE_TEXT.starting, services]);
     case "scanning":
-      return keep(["Reading older spans…", formatCoverage(s), services]);
+      return keep([STATE_TEXT.scanning, formatCoverage(s), services]);
     case "probing":
-      return keep(["Checking unconnected services…", services]);
+      return keep([STATE_TEXT.probing, services]);
     case "live": {
       if (behindMs > 0) {
-        return keep(["Catching up", `${secs(behindMs)} s behind`, services]);
+        return keep([
+          STATE_TEXT.catchingUp,
+          `${secs(behindMs)} s behind`,
+          services,
+        ]);
       }
       const why = partialWhy(s);
       return keep([
-        "Live",
+        STATE_TEXT.live,
         services,
         why ? `${formatCoverage(s)} (${why})` : null,
         updatedAgoMs === null ? null : `updated ${agoText(updatedAgoMs)} ago`,
@@ -74,7 +89,7 @@ export function statusParts(
       ]);
     }
     case "paused":
-      return keep(["Paused while the tab is hidden", services]);
+      return keep([STATE_TEXT.paused, services]);
     case "error":
       return [];
   }
@@ -87,6 +102,42 @@ export function scanStatusText(
 ): string | null {
   const parts = statusParts(s, updatedAgoMs);
   return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+/**
+ * What the screen reader hears: only the state in words, plus why the scan
+ * stopped early when it did ("Live · request limit reached"). It leaves out
+ * the coverage, the count, the delay and "updated … ago", which change on
+ * almost every snapshot, so it is announced again only when the state or the
+ * reason changes. Empty when the scan failed (the notice announces that).
+ */
+export function spokenStatus(s: ServiceMapSnapshot | null): string {
+  const plain = (t: string) => t.replace(/…$/, "");
+  if (!s) return plain(STATE_TEXT.starting);
+  const { state, behindMs } = s.scan;
+  let words: string;
+  switch (state) {
+    case "idle":
+    case "seeding":
+      words = STATE_TEXT.starting;
+      break;
+    case "scanning":
+      words = STATE_TEXT.scanning;
+      break;
+    case "probing":
+      words = STATE_TEXT.probing;
+      break;
+    case "live":
+      words = behindMs > 0 ? STATE_TEXT.catchingUp : STATE_TEXT.live;
+      break;
+    case "paused":
+      words = STATE_TEXT.paused;
+      break;
+    case "error":
+      return "";
+  }
+  const why = partialWhy(s);
+  return why ? `${plain(words)} · ${why}` : plain(words);
 }
 
 /** Only the non-zero counters: "312 calls could not be attributed · 18 duplicate spans skipped". Empty when all are zero. */
@@ -113,6 +164,10 @@ export function incompleteText(s: ServiceMapSnapshot): string[] {
   if (d.seedTruncated)
     out.push(
       "Map incomplete: the overview query hit its row limit, some databases and APIs may be missing"
+    );
+  if (d.latencyTruncated)
+    out.push(
+      "Timing incomplete: the timing query hit its row limit, so some cards may be missing numbers"
     );
   return out;
 }
@@ -171,9 +226,7 @@ export function ServiceMapHeader({
         snapshot,
         updatedAt === null ? null : Math.max(0, now - updatedAt)
       )
-    : "Looking for spans…";
-  // Announced without the ticking "updated … ago" part.
-  const spoken = snapshot ? scanStatusText(snapshot) : status;
+    : STATE_TEXT.starting;
   return (
     <header className="sm-header flex h-[58px] shrink-0 items-center gap-[14px] px-6">
       <h2
@@ -201,9 +254,10 @@ export function ServiceMapHeader({
           </span>
         </p>
       )}
-      {/* Only the state is announced, not every tick of "updated … ago". */}
+      {/* Only the state (and why the scan stopped early) is announced, not
+        the counts and times that change with nearly every snapshot. */}
       <span className="sr-only" aria-live="polite" data-testid="sm-live-status">
-        {spoken}
+        {spokenStatus(snapshot)}
       </span>
     </header>
   );

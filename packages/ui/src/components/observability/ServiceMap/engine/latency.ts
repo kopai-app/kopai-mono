@@ -8,22 +8,14 @@ import {
   FAILING_ERROR_RATE,
   FAILING_MIN_ERRORS,
   LATENCY_BUCKET_MS,
+  LATENCY_LIMIT,
   M_MS,
-  SEED_LIMIT,
   SLOW_MIN_DELTA_MS,
   SLOW_RATIO,
 } from "./config.js";
 import { classifyPeer, KnownServices } from "./peer-keys.js";
 import { isoOf } from "./time.js";
 import type { LatencyBasis, NodeHealth, NodeLatency } from "./types.js";
-
-export {
-  FAILING_ERROR_RATE,
-  FAILING_MIN_ERRORS,
-  LATENCY_BUCKET_MS,
-  SLOW_MIN_DELTA_MS,
-  SLOW_RATIO,
-} from "./config.js";
 
 type AggregateRow = kopaiQuery.KopaiAggregateRow;
 
@@ -62,12 +54,23 @@ const MEASURES: kopaiQuery.TraceAggregateQuery["measures"] = [
   { op: "COUNT", as: "calls" },
   { op: "AVG", column: "Duration", as: "avgNs" },
   { op: "ERROR_RATE", as: "errRate" },
+  // Start of the bucket's latest span: only used to sort newest bucket first.
+  { op: "MAX", column: "Timestamp", as: "lastStart" },
+];
+
+/**
+ * Newest bucket first: a row's latest span lies inside its bucket, so a
+ * result cut at the row limit loses the oldest buckets.
+ */
+const NEWEST_FIRST: kopaiQuery.TraceAggregateQuery["orderBy"] = [
+  { type: "measure", alias: "lastStart", direction: "desc" },
 ];
 
 /**
  * Two 5-minute time-series aggregates over `[now − M, now]`: services by
  * `service.name` + `SpanKind`, and Client/Producer spans by the peer
  * attributes (the same grouping as the seed's virtual-edge aggregate).
+ * Rows come newest bucket first, at most `LATENCY_LIMIT` per query.
  */
 export function buildLatencyQueries(
   nowMs: number,
@@ -90,7 +93,8 @@ export function buildLatencyQueries(
       dimensions: ["service.name", "SpanKind"],
       measures: MEASURES,
       output,
-      limit: SEED_LIMIT,
+      orderBy: NEWEST_FIRST,
+      limit: LATENCY_LIMIT,
     },
     virtual: {
       signal: "traces",
@@ -100,9 +104,20 @@ export function buildLatencyQueries(
       dimensions: EDGE_DIMENSIONS,
       measures: MEASURES,
       output,
-      limit: SEED_LIMIT,
+      orderBy: NEWEST_FIRST,
+      limit: LATENCY_LIMIT,
     },
   };
+}
+
+/** True when either answer is full: rows past the limit were left out. */
+export function latencyTruncated(
+  serviceRows: readonly AggregateRow[],
+  virtualRows: readonly AggregateRow[]
+): boolean {
+  return (
+    serviceRows.length >= LATENCY_LIMIT || virtualRows.length >= LATENCY_LIMIT
+  );
 }
 
 function num(v: unknown): number {
@@ -236,7 +251,10 @@ function median(values: number[]): number {
   return v.length % 2 === 1 ? hi : ((v[mid - 1] ?? hi) + hi) / 2;
 }
 
-/** Points, recent average and rate, usual (median) baseline and health of one series. */
+/**
+ * Points, recent average and rate, usual (median) baseline, slowness and
+ * health of one series.
+ */
 export function summarizeLatency(series: LatencySeries): NodeLatency {
   const points = series.map((s) => (s.calls > 0 ? s.durMs / s.calls : null));
   const errorRates = series.map((s) =>
@@ -261,6 +279,12 @@ export function summarizeLatency(series: LatencySeries): NodeLatency {
   const usualMs =
     baseline.length >= MIN_BASELINE_SLOTS ? median(baseline) : null;
 
+  const slow =
+    usualMs !== null &&
+    currentMs !== null &&
+    currentMs >= SLOW_RATIO * usualMs &&
+    currentMs - usualMs >= SLOW_MIN_DELTA_MS;
+
   let health: NodeHealth = "ok";
   if (currentCalls === 0) health = "idle";
   else if (
@@ -268,12 +292,7 @@ export function summarizeLatency(series: LatencySeries): NodeLatency {
     currentErrors >= FAILING_MIN_ERRORS
   ) {
     health = "failing";
-  } else if (
-    usualMs !== null &&
-    currentMs !== null &&
-    currentMs >= SLOW_RATIO * usualMs &&
-    currentMs - usualMs >= SLOW_MIN_DELTA_MS
-  ) {
+  } else if (slow) {
     health = "slow";
   }
   return {
@@ -286,6 +305,7 @@ export function summarizeLatency(series: LatencySeries): NodeLatency {
     currentCalls,
     currentCallsPerSec,
     currentErrors,
+    slow,
     health,
   };
 }

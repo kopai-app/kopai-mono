@@ -84,6 +84,7 @@ interface Health {
   failing?: string[];
 }
 
+/** Built frames, keyed by the fixture name and every option they depend on. */
 const cache = new Map<string, ServiceMapSnapshot[]>();
 function frames(
   name: string,
@@ -91,10 +92,11 @@ function frames(
   inactive: string[] = [],
   latency: Health = {}
 ): ServiceMapSnapshot[] {
-  let s = cache.get(name);
+  const key = JSON.stringify([name, inactive, latency]);
+  let s = cache.get(key);
   if (!s) {
     s = fixtureSnapshots(make(), { inactive, latency });
-    cache.set(name, s);
+    cache.set(key, s);
   }
   return s;
 }
@@ -120,7 +122,8 @@ function fixtureStory(
 /**
  * A small shop like the one the demo traffic script produces: a web UI, an
  * inventory and a payment service, RabbitMQ and two HTTP targets. The
- * exchange-rate API has turned slow, so its card and the path to it are amber.
+ * exchange-rate API has turned slow, so its card shows its average in amber;
+ * the path to it stays grey (lines show failures, not slowness).
  */
 function smallShop(): Fixture {
   const svc = (id: string, spans: number): FixtureNode => ({
@@ -197,8 +200,8 @@ const FEW_SPANS: Record<string, [number, number, number]> = {
  * A quiet local setup a few minutes after start: 13 spans, one bucket of
  * history, a failure or two. Nothing is red (too few failures to call a
  * node failing; the cards give the count instead), there is no sparkline
- * yet, the header names the services that are not linked, and the tray
- * edges go around the cards between caller and callee.
+ * yet, the notice over the top of the map names the services that are not
+ * linked, and the tray edges go around the cards between caller and callee.
  */
 export const SplitShopFewSpans: Story = {
   args: { frame: 1 },

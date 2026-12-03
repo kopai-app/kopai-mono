@@ -4,7 +4,12 @@ import {
   OptimizedDatasource,
   createOptimizedDatasource,
 } from "./optimized-datasource.js";
-import { otlp, denormalizedSignals, type datasource } from "@kopai/core";
+import {
+  otlp,
+  denormalizedSignals,
+  dataFilterSchemas,
+  type datasource,
+} from "@kopai/core";
 import { initializeDatabase } from "./initialize-database.js";
 import { SqliteDatasourceQueryError } from "./sqlite-datasource-error.js";
 
@@ -2687,7 +2692,9 @@ describe("OptimizedDatasource", () => {
         await mk("t-a-err", "a1", "a", true, "3000000000000000");
       });
 
-      const ids = async (f: object) =>
+      const ids = async (
+        f: Partial<Parameters<typeof readDs.getTraceSummaries>[0]>
+      ) =>
         (
           await readDs.getTraceSummaries({
             limit: 20,
@@ -2711,6 +2718,17 @@ describe("OptimizedDatasource", () => {
 
       it("leaves results unchanged without the filter", async () => {
         expect(await ids({})).toEqual(["t-ok", "t-b-err", "t-a-err"]);
+      });
+
+      it("accepts only the stored status names", () => {
+        const schema = dataFilterSchemas.traceSummariesFilterSchema;
+        for (const statusCode of ["Unset", "Ok", "Error"]) {
+          expect(schema.safeParse({ statusCode }).success).toBe(true);
+        }
+        // The stores compare exactly, so another case would match nothing.
+        for (const statusCode of ["ERROR", "error", "OK", ""]) {
+          expect(schema.safeParse({ statusCode }).success).toBe(false);
+        }
       });
     });
 

@@ -13,6 +13,7 @@ import {
   diagnosticsText,
   incompleteText,
   scanStatusText,
+  spokenStatus,
   statusParts,
 } from "./ServiceMapHeader.js";
 
@@ -113,13 +114,33 @@ describe("statusParts", () => {
     ]);
   });
 
-  it("counts services, singular and plural, and leaves the count out for an empty map", () => {
-    const two = fixtureSnapshot({
-      nodes: [one, { id: "db", kind: "database", spans: 0 }],
+  it("counts only services, singular and plural, and leaves the count out for an empty map", () => {
+    const db = { id: "db", kind: "database" as const, spans: 0 };
+    const queue = { id: "mq", kind: "messaging" as const, spans: 0 };
+    const api = { id: "ext", kind: "external" as const, spans: 0 };
+    const withDb = fixtureSnapshot({ nodes: [one, db], edges: [], hub: "api" });
+    expect(statusParts(withDb)).toContain("1 service");
+    const three = fixtureSnapshot({
+      nodes: [
+        one,
+        { id: "web", kind: "service", spans: 10 },
+        { id: "cart", kind: "service", spans: 10 },
+        db,
+        queue,
+        api,
+        { id: "mq2", kind: "messaging", spans: 0 },
+      ],
       edges: [],
       hub: "api",
     });
-    expect(statusParts(two)).toContain("2 services");
+    expect(statusParts(three)).toContain("3 services");
+    // Only databases, queues and APIs: the part is still shown.
+    const noServices = fixtureSnapshot({
+      nodes: [db, queue],
+      edges: [],
+      hub: "db",
+    });
+    expect(statusParts(noServices)).toContain("0 services");
     const none = fixtureSnapshot({ nodes: [], edges: [], hub: "" });
     expect(statusParts(none)).toEqual(["Live", "refreshes every 10 s"]);
   });
@@ -134,6 +155,43 @@ describe("scanStatusText", () => {
 
   it("is null when the scan failed", () => {
     expect(scanStatusText(snap({ scan: { state: "error" } }))).toBeNull();
+  });
+});
+
+describe("spokenStatus", () => {
+  it("is the state in words, plus why the scan stopped early", () => {
+    const cases: [Parameters<typeof snap>[0], string][] = [
+      [{ scan: { state: "idle", stopReason: null } }, "Looking for spans"],
+      [{ scan: { state: "seeding", stopReason: null } }, "Looking for spans"],
+      [
+        { coveredMin: 6, scan: { state: "scanning", stopReason: null } },
+        "Reading older spans",
+      ],
+      [
+        { coveredMin: 6, scan: { state: "probing", stopReason: "budget" } },
+        "Checking unconnected services · request limit reached",
+      ],
+      [{}, "Live"],
+      [{ scan: { state: "live", stopReason: "no-more-data" } }, "Live"],
+      [
+        { coveredMin: 6, scan: { state: "live", stopReason: "budget" } },
+        "Live · request limit reached",
+      ],
+      [
+        { coveredMin: 6, scan: { state: "live", stopReason: "error" } },
+        "Live · a request failed",
+      ],
+      [{ scan: { behindMs: 42_400 } }, "Catching up"],
+      [
+        { scan: { state: "paused", stopReason: null } },
+        "Paused while the tab is hidden",
+      ],
+      [{ scan: { state: "error", stopReason: null }, error: "x" }, ""],
+    ];
+    for (const [over, text] of cases) {
+      expect(spokenStatus(snap(over))).toBe(text);
+    }
+    expect(spokenStatus(null)).toBe("Looking for spans");
   });
 });
 
@@ -190,7 +248,7 @@ describe("ServiceMapHeader", () => {
     render(<ServiceMapHeader snapshot={null} />);
     expect(summary()).toBe("Looking for spans…");
     expect(screen.getByTestId("sm-live-status").textContent).toBe(
-      "Looking for spans…"
+      "Looking for spans"
     );
   });
 
@@ -201,9 +259,7 @@ describe("ServiceMapHeader", () => {
     expect(summary()).toMatch(
       /^Live · 1 service · updated [4-5] s ago · refreshes every 10 s$/
     );
-    expect(screen.getByTestId("sm-live-status").textContent).toBe(
-      "Live · 1 service · refreshes every 10 s"
-    );
+    expect(screen.getByTestId("sm-live-status").textContent).toBe("Live");
   });
 
   it("omits 'updated … ago' without an update time", () => {
@@ -218,6 +274,72 @@ describe("ServiceMapHeader", () => {
     expect(live[0]).toBe(screen.getByTestId("sm-live-status"));
     expect(live[0]!.getAttribute("aria-live")).toBe("polite");
     expect(live[0]!.classList).toContain("sr-only");
+  });
+
+  it("announces the same words while only the coverage, counts and delay change", () => {
+    const spoken = () => screen.getByTestId("sm-live-status").textContent;
+    const two = (over: Parameters<typeof snap>[0]) =>
+      fixtureSnapshot(
+        {
+          nodes: [one, { id: "web", kind: "service", spans: 9 }],
+          edges: [],
+          hub: "api",
+        },
+        over
+      );
+    // Scanning: coverage and the number of services grow.
+    const { rerender } = render(
+      <ServiceMapHeader
+        snapshot={snap({
+          coveredMin: 6,
+          scan: { state: "scanning", stopReason: null },
+        })}
+      />
+    );
+    const first = summary();
+    expect(spoken()).toBe("Reading older spans");
+    rerender(
+      <ServiceMapHeader
+        snapshot={two({
+          coveredMin: 24,
+          scan: { state: "scanning", stopReason: null },
+        })}
+      />
+    );
+    expect(summary()).not.toBe(first);
+    expect(spoken()).toBe("Reading older spans");
+
+    // Catching up: the delay shrinks.
+    rerender(
+      <ServiceMapHeader snapshot={snap({ scan: { behindMs: 42_400 } })} />
+    );
+    const behind = summary();
+    expect(spoken()).toBe("Catching up");
+    rerender(
+      <ServiceMapHeader snapshot={two({ scan: { behindMs: 12_000 } })} />
+    );
+    expect(summary()).not.toBe(behind);
+    expect(spoken()).toBe("Catching up");
+
+    // Live after a partial scan: the reason stays, the coverage may change.
+    rerender(
+      <ServiceMapHeader
+        snapshot={snap({
+          coveredMin: 6,
+          scan: { state: "live", stopReason: "budget" },
+        })}
+      />
+    );
+    expect(spoken()).toBe("Live · request limit reached");
+    rerender(
+      <ServiceMapHeader
+        snapshot={two({
+          coveredMin: 9,
+          scan: { state: "live", stopReason: "budget" },
+        })}
+      />
+    );
+    expect(spoken()).toBe("Live · request limit reached");
   });
 
   it("has no Details toggle, error or diagnostics (they live in the legend and the notice)", () => {
@@ -311,6 +433,11 @@ describe("incompleteText", () => {
       expect.stringMatching(
         /^Map incomplete: the overview query hit its row limit/
       ),
+    ]);
+    expect(
+      incompleteText(snap({ diagnostics: { latencyTruncated: true } }))
+    ).toEqual([
+      "Timing incomplete: the timing query hit its row limit, so some cards may be missing numbers",
     ]);
   });
 });

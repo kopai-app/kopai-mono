@@ -1,7 +1,11 @@
 import type { OtelTracesRow, SearchResult, TracesDataFilter } from "@kopai/sdk";
 import { buildSeedQueries, parseSeed } from "./aggregate-seed.js";
 import type { EngineConfig } from "./config.js";
-import { buildLatencyQueries, parseLatency } from "./latency.js";
+import {
+  buildLatencyQueries,
+  latencyTruncated,
+  parseLatency,
+} from "./latency.js";
 import { createGraphState, type GraphState } from "./graph-state.js";
 import { createJoinBuffer, type JoinBuffer } from "./join-buffer.js";
 import { msToNs, nsMinusOne, nsToMs } from "./time.js";
@@ -115,6 +119,7 @@ export class ScanRun {
   private readonly fwdReader: TupleReader;
   private readonly probeReader: TupleReader;
   private seedTruncated = false;
+  private latencyTruncated = false;
   private clientNoPeer = 0;
   private probeSelfCalls = 0;
   private lastSeedMs = 0;
@@ -163,6 +168,7 @@ export class ScanRun {
       nodeCap: this.cfg.nodeCap,
       edgeCap: this.cfg.edgeCap,
       windowMs: this.cfg.windowMs,
+      latencyStaleMs: this.cfg.latencyStaleMs,
     });
     this.join = createJoinBuffer({
       cap: this.cfg.joinCap,
@@ -274,6 +280,7 @@ export class ScanRun {
         nodeCapHit: g.nodeCapHit,
         edgesDropped: g.edgesDropped,
         seedTruncated: this.seedTruncated,
+        latencyTruncated: this.latencyTruncated,
       },
       error: this.error,
     };
@@ -591,33 +598,55 @@ export class ScanRun {
   }
 
   /**
-   * Node latency: two 5-minute time-series aggregates, one try per cycle. A
-   * failure keeps the last good latency; the next cycle tries again.
+   * Node latency: two 5-minute time-series aggregates over one window, one
+   * try per cycle. The window ends when the first request is sent (a pause
+   * can hold it), and the answers are stamped with that time. When a pause
+   * held the second request for more than a refresh interval, both are
+   * fetched again once over a new window. A failure keeps the last good
+   * latency; snapshots drop it once it is `latencyStaleMs` old.
    */
   private async fetchLatency(): Promise<void> {
-    const builtAt = this.clock.now();
-    const q = buildLatencyQueries(builtAt, this.cfg.windowMs);
     const always = () => true;
-    const services = await this.attempt(
-      always,
-      (signal) => this.client.queryTracesAggregate(q.services, { signal }),
-      1
-    );
-    if (!services) return;
-    const virtual = await this.attempt(
-      always,
-      (signal) => this.client.queryTracesAggregate(q.virtual, { signal }),
-      1
-    );
-    if (!virtual) return;
-    this.graph.applyLatency(
-      parseLatency(services.data, virtual.data, {
-        nowMs: builtAt,
-        windowMs: this.cfg.windowMs,
-      }),
-      builtAt
-    );
-    this.onChange();
+    for (let round = 0; round < 2; round++) {
+      const services = await this.attempt(
+        always,
+        async (signal) => {
+          const builtAt = this.clock.now();
+          const q = buildLatencyQueries(builtAt, this.cfg.windowMs);
+          const res = await this.client.queryTracesAggregate(q.services, {
+            signal,
+          });
+          return { builtAt, q, rows: res.data };
+        },
+        1
+      );
+      if (!services) return;
+      let sentAt = services.builtAt;
+      const virtual = await this.attempt(
+        always,
+        (signal) => {
+          sentAt = this.clock.now();
+          return this.client.queryTracesAggregate(services.q.virtual, {
+            signal,
+          });
+        },
+        1
+      );
+      if (!virtual) return;
+      if (round === 0 && sentAt - services.builtAt > this.cfg.latencyMs) {
+        continue;
+      }
+      this.graph.applyLatency(
+        parseLatency(services.rows, virtual.data, {
+          nowMs: services.builtAt,
+          windowMs: this.cfg.windowMs,
+        }),
+        services.builtAt
+      );
+      this.latencyTruncated = latencyTruncated(services.rows, virtual.data);
+      this.onChange();
+      return;
+    }
   }
 
   /** Wait before the next live seed refresh: 30 s, 60 s … up to seedRefreshMs after failures. */

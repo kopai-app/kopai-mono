@@ -3,6 +3,8 @@ import type { OtelTracesRow } from "@kopai/sdk";
 import {
   DEFAULT_CONFIG,
   DELAY_MS,
+  LATENCY_LIMIT,
+  LATENCY_STALE_MS,
   M_MS,
   PROBE_RESERVE,
   SCAN_MAX_REQUESTS,
@@ -814,6 +816,75 @@ describe("live latency refresh", () => {
     const nodes = engine.getSnapshot()?.nodes ?? [];
     expect(nodes.find((n) => n.id === "a")?.latency?.currentMs).toBeCloseTo(20);
     expect(nodes.find((n) => n.id === "b")?.latency).toBeNull();
+    expect(engine.getSnapshot()?.diagnostics.latencyTruncated).toBe(false);
+    engine.stop();
+  });
+
+  it("flags a latency answer that hit its row limit in the diagnostics", async () => {
+    const full = Array.from({ length: LATENCY_LIMIT }, () => ({
+      "service.name": "a",
+      SpanKind: "Server",
+      calls: 1,
+      avgNs: 20_000_000,
+      errRate: 0,
+    }));
+    const { engine, untilPhase, clock } = setup({
+      seed: (w) => (w === "nodes" ? seedNodeRows({ a: 10, b: 5 }) : []),
+      latency: (which) => (which === "services" ? full : []),
+      backward: abPages(2),
+    });
+    engine.start();
+    await untilPhase("live", 6 * M_MS);
+    await clock.advance(5_000);
+    expect(engine.getSnapshot()?.diagnostics.latencyTruncated).toBe(true);
+    engine.stop();
+  });
+
+  it("a pause between the two latency requests fetches both again over a new window", async () => {
+    let pauseNow: (() => void) | null = null;
+    const { engine, mock, untilPhase, clock } = setup({
+      seed: (w) => (w === "nodes" ? seedNodeRows({ a: 10, b: 5 }) : []),
+      latency: (which) => {
+        if (which !== "services") return [];
+        const pause = pauseNow;
+        pauseNow = null;
+        pause?.();
+        return [
+          {
+            "service.name": "a",
+            SpanKind: "Server",
+            calls: 4,
+            avgNs: 20_000_000,
+            errRate: 0,
+          },
+        ];
+      },
+      backward: abPages(2),
+    });
+    engine.start();
+    await untilPhase("live", 6 * M_MS);
+    await clock.advance(5_000);
+    const before = mock.calls.filter(isLatencyAgg).length;
+    // The next services answer arrives, then a pause holds the virtual request.
+    pauseNow = () => engine.pause();
+    await clock.advance(60_000);
+    expect(mock.calls.filter(isLatencyAgg)).toHaveLength(before + 1);
+    await clock.advance(5 * 60_000);
+    engine.resume();
+    await clock.advance(5_000);
+    const end = (i: number) => {
+      const c = mock.calls.filter(isLatencyAgg)[before + i];
+      const q = c?.arg as { timeDimension: { endTime: string } } | undefined;
+      return Date.parse(q?.timeDimension.endTime ?? "");
+    };
+    expect(mock.calls.filter(isLatencyAgg)).toHaveLength(before + 4);
+    // The held request kept the old window; both were then sent over a new one.
+    expect(end(1)).toBe(end(0));
+    expect(end(3)).toBe(end(2));
+    expect(end(2) - end(0)).toBeGreaterThanOrEqual(5 * 60_000);
+    expect(
+      engine.getSnapshot()?.nodes.find((n) => n.id === "a")?.latency?.currentMs
+    ).toBeCloseTo(20);
     engine.stop();
   });
 
@@ -853,16 +924,29 @@ describe("live latency refresh", () => {
     expect(
       engine.getSnapshot()?.nodes.find((n) => n.id === "a")?.latency
     ).toBeNull();
-    // Recovers on a later cycle; a later failure keeps the last good latency.
+    // Recovers on a later cycle.
     down = false;
     await clock.advance(70_000);
-    const good = engine.getSnapshot()?.nodes.find((n) => n.id === "a")?.latency;
+    const latencyOfA = () =>
+      engine.getSnapshot()?.nodes.find((n) => n.id === "a")?.latency;
+    const good = latencyOfA();
     expect(good?.currentMs).toBeCloseTo(20);
+    // Its window ends when the last good services request was sent.
+    const goodAt = Math.max(
+      ...mock.calls
+        .filter((c) => isLatencyAgg(c) && !c.failed)
+        .map((c) => c.startMs)
+    );
+    // Later failures keep the last good latency until it is too old...
     down = true;
-    await clock.advance(130_000);
+    await clock.advance(goodAt + LATENCY_STALE_MS - 5_000 - clock.now());
     expect(
-      engine.getSnapshot()?.nodes.find((n) => n.id === "a")?.latency
-    ).toEqual(good);
+      mock.calls.some((c) => isLatencyAgg(c) && c.failed && c.startMs > goodAt)
+    ).toBe(true);
+    expect(latencyOfA()).toEqual(good);
+    // ...then the cards show no timing rather than old numbers.
+    await clock.advance(15_000);
+    expect(latencyOfA()).toBeNull();
     engine.stop();
   });
 

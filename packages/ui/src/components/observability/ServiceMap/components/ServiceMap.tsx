@@ -20,6 +20,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent,
   type RefObject,
 } from "react";
 import type { NodeDetails, NodeDetailsRequest } from "../engine/details.js";
@@ -30,6 +31,7 @@ import {
   type LayoutResult,
   type LayoutState,
 } from "../layout/layout-d.js";
+import { stableJson } from "../session/session-manager.js";
 import {
   useServiceMap,
   type UseServiceMapOptions,
@@ -338,6 +340,17 @@ export function useNodeDetails(
     : { details: null, loading: key !== null };
 }
 
+/** True for a field that takes typed text: Escape there belongs to the field. */
+function isTextField(target: EventTarget): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return (
+    target.tagName === "INPUT" ||
+    target.tagName === "TEXTAREA" ||
+    target.tagName === "SELECT" ||
+    target.isContentEditable
+  );
+}
+
 export function ServiceMapView({
   snapshot,
   onRetry,
@@ -371,6 +384,10 @@ export function ServiceMapView({
         : (snapshot?.nodes.find((n) => n.id === selectedId) ?? null),
     [snapshot, selectedId]
   );
+  // A selected node that is missing from a snapshot is deselected for good:
+  // the details never reopen by themselves when it comes back. Before the
+  // first snapshot there is nothing to compare with, so the selection stays.
+  if (snapshot && selectedId !== null && !selected) setSelectedId(null);
   const { details, loading } = useNodeDetails(loadDetails, selected);
   const errorsServiceOf = useMemo(
     () => (snapshot ? errorsServices(snapshot) : null),
@@ -378,18 +395,16 @@ export function ServiceMapView({
   );
   const close = useCallback(() => setSelectedId(null), []);
 
-  // Escape closes the details (not while typing in Find or another field).
-  useEffect(() => {
-    if (!selected) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      const t = e.target as HTMLElement | null;
-      if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
-      setSelectedId(null);
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [selected]);
+  // Escape anywhere in this map closes its details, unless something inside
+  // the map already used the key (the legend's help, the Find box) or it was
+  // typed in a field.
+  const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.key !== "Escape" || !selected) return;
+    if (e.isDefaultPrevented() || e.nativeEvent.defaultPrevented) return;
+    if (isTextField(e.target)) return;
+    e.preventDefault();
+    setSelectedId(null);
+  };
 
   let body;
   let showsMap = false;
@@ -446,6 +461,7 @@ export function ServiceMapView({
         } as CSSProperties
       }
       aria-label="Service map"
+      onKeyDown={onKeyDown}
     >
       <div className="sm-main flex min-w-0 flex-1 flex-col">
         <ServiceMapHeader
@@ -518,6 +534,31 @@ export interface ServiceMapProps extends UseServiceMapOptions {
   onServiceMetricsClick?: (service: string) => void;
 }
 
+const clientIds = new WeakMap<object, number>();
+let lastClientId = 0;
+
+/**
+ * Names the source a map reads from: the client by identity, or the
+ * server and its auth by value. The view starts afresh (no selection) when
+ * it changes.
+ */
+function sourceKey({
+  client,
+  baseUrl,
+  headers,
+  token,
+}: UseServiceMapOptions): string {
+  if (client) {
+    let id = clientIds.get(client);
+    if (id === undefined) {
+      id = ++lastClientId;
+      clientIds.set(client, id);
+    }
+    return `client ${id}`;
+  }
+  return `server ${stableJson([baseUrl ?? "", headers ?? null, token ?? ""])}`;
+}
+
 /** The live Service Map: the tab's shared session rendered by `ServiceMapView`. */
 export function ServiceMap({
   height,
@@ -530,6 +571,7 @@ export function ServiceMap({
   const { snapshot, retry, layoutSlot, details } = useServiceMap(options);
   return (
     <ServiceMapView
+      key={sourceKey(options)}
       snapshot={snapshot}
       onRetry={retry}
       height={height}

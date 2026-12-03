@@ -34,6 +34,7 @@ export const ZERO_DIAGNOSTICS: Diagnostics = {
   nodeCapHit: false,
   edgesDropped: 0,
   seedTruncated: false,
+  latencyTruncated: false,
 };
 
 export interface FixtureSnapshotOptions {

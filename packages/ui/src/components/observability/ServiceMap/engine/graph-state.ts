@@ -1,5 +1,5 @@
 import { createBuckets, type Buckets } from "./buckets.js";
-import { EDGE_CAP, M_MS, NODE_CAP } from "./config.js";
+import { EDGE_CAP, LATENCY_STALE_MS, M_MS, NODE_CAP } from "./config.js";
 import { summarizeLatency, type LatencySeries } from "./latency.js";
 import type {
   NodeKind,
@@ -89,8 +89,15 @@ export interface GraphState {
    * service with no traffic in the window stays dimmed.
    */
   addServices(ids: readonly string[]): void;
-  /** Stores the latest latency series per node id (replaced wholesale). */
-  applyLatency(series: ReadonlyMap<string, LatencySeries>, nowMs: number): void;
+  /**
+   * Stores the latest latency series per node id (replaced wholesale), built
+   * over the window that ends at `builtAtMs`. A snapshot more than
+   * `latencyStaleMs` later gives every node null latency.
+   */
+  applyLatency(
+    series: ReadonlyMap<string, LatencySeries>,
+    builtAtMs: number
+  ): void;
   /** Counts one span of a service read from a page. */
   observeSpan(svc: string, tsMs: number, err: boolean): void;
   /** Counts one real cross-service call. False when a cap refused it. */
@@ -116,6 +123,7 @@ export interface GraphStateOptions {
   nodeCap?: number;
   edgeCap?: number;
   windowMs?: number;
+  latencyStaleMs?: number;
 }
 
 /**
@@ -127,6 +135,7 @@ export function createGraphState(opts: GraphStateOptions = {}): GraphState {
   const nodeCap = opts.nodeCap ?? NODE_CAP;
   const edgeCap = opts.edgeCap ?? EDGE_CAP;
   const windowMs = opts.windowMs ?? M_MS;
+  const latencyStaleMs = opts.latencyStaleMs ?? LATENCY_STALE_MS;
   const nodes = new Map<string, NodeRec>();
   const edges = new Map<string, EdgeRec>();
   const degree = new Map<string, number>();
@@ -136,6 +145,7 @@ export function createGraphState(opts: GraphStateOptions = {}): GraphState {
   let hub: string | null = null;
   let hubChosen = false;
   let latency: ReadonlyMap<string, LatencySeries> = new Map();
+  let latencyAtMs = Number.NEGATIVE_INFINITY;
 
   function ensureNode(
     id: string,
@@ -242,8 +252,9 @@ export function createGraphState(opts: GraphStateOptions = {}): GraphState {
       }
     },
 
-    applyLatency(series) {
+    applyLatency(series, builtAtMs) {
       latency = new Map(series);
+      latencyAtMs = builtAtMs;
     },
 
     observeSpan(svc, tsMs, err) {
@@ -295,6 +306,8 @@ export function createGraphState(opts: GraphStateOptions = {}): GraphState {
 
     buildSnapshot(nowMs) {
       const lo = nowMs - windowMs;
+      // Old timing is not shown as recent: past the limit, no node has any.
+      const fresh = nowMs - latencyAtMs <= latencyStaleMs;
       const snapNodes: SnapshotNode[] = [...nodes.values()]
         .map((n) => {
           const fromSeed = n.seedSpans > 0;
@@ -307,7 +320,7 @@ export function createGraphState(opts: GraphStateOptions = {}): GraphState {
             spans,
             errorRate: spans > 0 ? errors / spans : 0,
             active: n.lastSeenMs >= lo || n.seedSpans > 0,
-            latency: summarizeOrNull(latency.get(n.id)),
+            latency: fresh ? summarizeOrNull(latency.get(n.id)) : null,
           };
         })
         .sort((a, b) => cmp(a.id, b.id));

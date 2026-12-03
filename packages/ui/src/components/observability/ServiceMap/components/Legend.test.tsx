@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { FAILING_ERROR_RATE, FAILING_MIN_ERRORS } from "../engine/config.js";
 import { discover, shop } from "../layout/fixtures.js";
 import { fixtureSnapshot } from "../test-utils/fixture-snapshot.js";
-import { HELP_SECTIONS, Legend, legendContent } from "./Legend.js";
+import { HELP_SECTIONS, LEGEND_TEXT, Legend, legendContent } from "./Legend.js";
 import { detailLines } from "./ServiceMapHeader.js";
 
 afterEach(cleanup);
@@ -150,6 +151,52 @@ describe("Legend help panel", () => {
     expect(screen.queryByTestId("sm-details")).toBeNull();
   });
 
+  it("marks an Escape pressed inside its map as used, and leaves one from elsewhere alone", () => {
+    render(
+      <div>
+        <button type="button">outside</button>
+        <section className="sm-root">
+          <button type="button">card</button>
+          <Legend snapshot={snapshot()} />
+        </section>
+      </div>
+    );
+    const toggle = screen.getByTestId("sm-details-toggle");
+    // fireEvent returns false when a listener called preventDefault.
+    fireEvent.click(toggle);
+    expect(fireEvent.keyDown(toggle, { key: "Escape" })).toBe(false);
+    expect(screen.queryByTestId("sm-details")).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(fireEvent.keyDown(screen.getByText("card"), { key: "Escape" })).toBe(
+      false
+    );
+    expect(screen.queryByTestId("sm-details")).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(
+      fireEvent.keyDown(screen.getByText("outside"), { key: "Escape" })
+    ).toBe(true);
+    expect(screen.queryByTestId("sm-details")).toBeNull();
+
+    // Closed, it takes no Escape at all.
+    expect(fireEvent.keyDown(toggle, { key: "Escape" })).toBe(true);
+  });
+
+  it("leaves an Escape that something else already used", () => {
+    render(<Legend snapshot={snapshot()} />);
+    const toggle = screen.getByTestId("sm-details-toggle");
+    fireEvent.click(toggle);
+    const used = (e: KeyboardEvent) => e.preventDefault();
+    window.addEventListener("keydown", used, true);
+    try {
+      fireEvent.keyDown(toggle, { key: "Escape" });
+    } finally {
+      window.removeEventListener("keydown", used, true);
+    }
+    expect(screen.getByTestId("sm-details")).toBeTruthy();
+  });
+
   it("closes on a mousedown outside, but not inside the panel", () => {
     render(
       <div>
@@ -162,5 +209,76 @@ describe("Legend help panel", () => {
     expect(screen.getByTestId("sm-details")).toBeTruthy();
     fireEvent.mouseDown(screen.getByText("outside"));
     expect(screen.queryByTestId("sm-details")).toBeNull();
+  });
+});
+
+describe("Legend wording", () => {
+  const allText = (
+    legend: Record<string, string>,
+    help: readonly { title: string; lines: readonly string[] }[]
+  ) =>
+    [
+      ...Object.values(legend),
+      ...help.flatMap((sec) => [sec.title, ...sec.lines]),
+    ].join("\n");
+
+  it("names failed calls in the dot rules, never just calls", () => {
+    const n = FAILING_MIN_ERRORS;
+    const pct = `${Math.round(FAILING_ERROR_RATE * 100)}%`;
+    expect(LEGEND_TEXT.warn).toContain(`fewer than ${n} failed calls`);
+    const dots = HELP_SECTIONS[0]!.lines.find((l) => l.startsWith("Red dot"))!;
+    expect(dots).toContain(
+      `${pct} or more failed, and at least ${n} failed calls`
+    );
+    expect(dots).toContain(`but fewer than ${n} failed calls`);
+    // A bare "3 calls" would read as all calls, not failed ones.
+    expect(allText(LEGEND_TEXT, HELP_SECTIONS)).not.toMatch(/\b\d+ calls\b/);
+  });
+
+  it("takes every number from the constants the map uses", async () => {
+    vi.resetModules();
+    vi.doMock("../engine/config.js", async (original) => ({
+      ...(await original<typeof import("../engine/config.js")>()),
+      FAILING_ERROR_RATE: 0.12,
+      FAILING_MIN_ERRORS: 7,
+      SLOW_RATIO: 2.5,
+      SLOW_MIN_DELTA_MS: 40,
+      M_MS: 45 * 60_000,
+    }));
+    vi.doMock("./edge-style.js", async (original) => ({
+      ...(await original<typeof import("./edge-style.js")>()),
+      EDGE_FAILING_RATE: 0.08,
+      EDGE_FAILING_MIN_ERRORS: 4,
+    }));
+    vi.doMock("./card-text.js", async (original) => ({
+      ...(await original<typeof import("./card-text.js")>()),
+      RECENT: "last 15 min",
+    }));
+    try {
+      const mocked = await import("./Legend.js");
+      const text = allText(mocked.LEGEND_TEXT, mocked.HELP_SECTIONS);
+      for (const part of [
+        "Failing · 12% or more of calls failed, at least 7",
+        "fewer than 7 failed calls",
+        "Cards · last 15 min",
+        "at least 2.5 times the usual average of the past 45 min, and at least 40 ms slower",
+        "12% or more failed, and at least 7 failed calls",
+        "no calls in the last 15 min",
+        "Lines · past 45 min",
+        "8% or more of its calls failed and at least 4 failed",
+        "8% or more failed but fewer than 4",
+      ]) {
+        expect(text).toContain(part);
+      }
+      // None of the real values is left typed in.
+      for (const stale of ["5%", "1.5", " 3 ", "60 min", "10 min", "25 ms"]) {
+        expect(text).not.toContain(stale);
+      }
+    } finally {
+      vi.doUnmock("../engine/config.js");
+      vi.doUnmock("./edge-style.js");
+      vi.doUnmock("./card-text.js");
+      vi.resetModules();
+    }
   });
 });
