@@ -12,6 +12,8 @@ export interface PeerAttrs {
   messagingDestination?: string | null;
   messagingOperation?: string | null;
   serverAddress?: string | null;
+  /** `server.port`; only read for local hosts (see `isLocalHost`). */
+  serverPort?: string | null;
 }
 
 /**
@@ -59,6 +61,31 @@ export function normaliseHost(raw: string): string {
   return h.replace(/\.+$/, "");
 }
 
+/** The port of `host:port` or `[v6]:port`, or "" when the address has none. */
+export function portOf(raw: string): string {
+  const h = raw.trim();
+  const bracketed = /^\[[^\]]*\]:(\d+)$/.exec(h);
+  if (bracketed) return bracketed[1] ?? "";
+  if (h.split(":").length - 1 !== 1) return "";
+  return /:(\d+)$/.exec(h)?.[1] ?? "";
+}
+
+/**
+ * True for a host that means "this machine" (already normalised). On a
+ * developer's machine every service is such a host, so only the port tells
+ * them apart.
+ */
+export function isLocalHost(host: string): boolean {
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    host === "host.docker.internal" ||
+    /^127(?:\.\d{1,3}){3}$/.test(host)
+  );
+}
+
 /** True for an IPv4 or IPv6 literal (already normalised). */
 export function isIpLiteral(host: string): boolean {
   return IPV4.test(host) || host.includes(":");
@@ -98,7 +125,8 @@ function clean(v: string | null | undefined): string {
 
 /**
  * R1-D3/D4/D6 priority list: `peer.service` → `db.system.name` (+namespace)
- * → `messaging.*` → `server.address`. The id comes from the highest-priority
+ * → `messaging.*` → `server.address` (plus `server.port` for a local host).
+ * The id comes from the highest-priority
  * name; the kind comes from the attribute family (R1-D3 note).
  */
 export function classifyPeer(
@@ -154,6 +182,15 @@ export function classifyPeer(
     const host = normaliseHost(address);
     if (!host) return { type: "no-peer" };
     if (known.matches(host)) return { type: "known-service" };
+    // A local host keeps its port: `localhost:8081` and `localhost:8082` are
+    // two different programs, not one "localhost".
+    const port = isLocalHost(host)
+      ? portOf(address) || clean(attrs.serverPort).replace(/\D/g, "")
+      : "";
+    if (port) {
+      const name = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+      return target(`ext:${name}`, name, "external", "out");
+    }
     return target(`ext:${host}`, host, "external", "out");
   }
   return { type: "no-peer" };

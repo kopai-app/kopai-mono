@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import fc from "fast-check";
 import { layoutFrames, type LayoutResult, type Point } from "./layout-d.js";
 import { discover, type Fixture, type FixtureFrame } from "./fixtures.js";
-import { LANE, ROW, TRAY_COL, TRAY_ROW } from "./constants.js";
+import { LANE, ROW, TRAY_COL, TRAY_GAP, TRAY_ROW } from "./constants.js";
 import type { NodeKind } from "../engine/types.js";
 
 /** Fixed seed so CI runs are reproducible; bounded runs keep CI inside its timeouts. */
@@ -182,6 +182,12 @@ function checkSequence(frames: FixtureFrame[]): void {
     expect(r.state.hub).toBe(hub);
     expect(r.positions.get(hub)).toEqual({ x: 0, y: 0 });
 
+    // the tray sits just below the lowest row in use (exact; monotonic by anchoring)
+    let maxRow = 0;
+    for (const sl of r.state.slots.values()) maxRow = Math.max(maxRow, sl.r);
+    expect(r.state.tray.top).toBe((maxRow + 1) * ROW + TRAY_GAP);
+    if (i === 0) expect(r.trayShift).toBe(0);
+
     if (r.tray.count > 0) seen.trayFrames++;
     if (i === 0) return;
     seen.shifts += r.shifts.length;
@@ -203,10 +209,14 @@ function checkSequence(frames: FixtureFrame[]): void {
       expect(Math.abs(s.dx) % LANE).toBe(0);
       expect(Math.sign(s.dx)).toBe(Math.sign(s.fromColumn));
     }
-    // a tray node never moves while it stays in the tray
+    // a tray node keeps its x; its y changes only by this frame's trayShift
+    expect(r.trayShift).toBeGreaterThanOrEqual(0);
+    if (prev.state) {
+      expect(r.state.tray.top - prev.state.tray.top).toBe(r.trayShift);
+    }
     for (const [id, p] of prev.tray.positions) {
       const q = r.tray.positions.get(id);
-      if (q) expect(q).toEqual(p);
+      if (q) expect(q).toEqual({ x: p.x, y: p.y + r.trayShift });
     }
     // reservations never shrink
     for (const [c, n] of prev.state?.lanes ?? []) {

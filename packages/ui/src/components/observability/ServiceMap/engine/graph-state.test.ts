@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { chooseHub, createGraphState, edgeId } from "./graph-state.js";
 import { createJoinBuffer } from "./join-buffer.js";
-import { EDGE_CAP, JOIN_CAP, NODE_CAP } from "./config.js";
+import { EDGE_CAP, JOIN_CAP, LATENCY_STALE_MS, NODE_CAP } from "./config.js";
 import type { ParsedSeed, Region, SpanTuple } from "./types.js";
 
 const MIN = 60_000;
@@ -360,4 +360,96 @@ describe("long run: caps independent of session length (Q2)", () => {
       expect(g.nodeCount()).toBe(NODE_CAP);
     }
   );
+});
+
+describe("applyLatency", () => {
+  const slot = (calls: number, avg: number) => ({
+    calls,
+    durMs: calls * avg,
+    errors: 0,
+  });
+
+  it("buildSnapshot sets latency per node; nodes without a series get null", () => {
+    const g = createGraphState();
+    g.applySeed(
+      seed({
+        nodes: [
+          { id: "a", spans: 1, errors: 0, errorRate: 0 },
+          { id: "b", spans: 1, errors: 0, errorRate: 0 },
+        ],
+      })
+    );
+    expect(g.buildSnapshot(NOW).nodes.every((n) => n.latency === null)).toBe(
+      true
+    );
+    g.applyLatency(
+      new Map([
+        [
+          "a",
+          [slot(1, 10), slot(1, 10), slot(1, 10), slot(1, 10), slot(2, 40)],
+        ],
+        ["ghost", [slot(1, 1)]],
+      ]),
+      NOW
+    );
+    const snap = g.buildSnapshot(NOW);
+    const a = snap.nodes.find((n) => n.id === "a")!;
+    expect(a.latency?.currentMs).toBeCloseTo(30); // (10 + 2×40) / 3
+    expect(a.latency?.points).toHaveLength(5);
+    expect(snap.nodes.find((n) => n.id === "b")?.latency).toBeNull();
+    // latency rows never create nodes
+    expect(snap.nodes.map((n) => n.id)).toEqual(["a", "b"]);
+  });
+
+  it("gives a node the same latency object until new timing arrives", () => {
+    const g = createGraphState();
+    g.addServices(["a"]);
+    g.applyLatency(new Map([["a", [slot(1, 10)]]]), NOW);
+    const first = g.buildSnapshot(NOW).nodes[0]?.latency;
+    expect(first).not.toBeNull();
+    // An unchanged card must not look changed to the view.
+    expect(g.buildSnapshot(NOW + 1000).nodes[0]?.latency).toBe(first);
+    g.applyLatency(new Map([["a", [slot(1, 10)]]]), NOW + 2000);
+    const second = g.buildSnapshot(NOW + 2000).nodes[0]?.latency;
+    expect(second).not.toBe(first);
+    expect(second).toEqual(first);
+  });
+
+  it("replaces the previous series wholesale", () => {
+    const g = createGraphState();
+    g.addServices(["a", "b"]);
+    g.applyLatency(
+      new Map([
+        ["a", [slot(1, 10)]],
+        ["b", [slot(1, 10)]],
+      ]),
+      NOW
+    );
+    g.applyLatency(new Map([["a", [slot(1, 20)]]]), NOW);
+    const nodes = g.buildSnapshot(NOW).nodes;
+    expect(nodes.find((n) => n.id === "a")?.latency?.points).toEqual([20]);
+    expect(nodes.find((n) => n.id === "b")?.latency).toBeNull();
+  });
+
+  it("drops latency older than the staleness limit, until a newer one arrives", () => {
+    const g = createGraphState();
+    g.addServices(["a"]);
+    g.applyLatency(new Map([["a", [slot(1, 10)]]]), NOW);
+    const at = (ms: number) =>
+      g.buildSnapshot(ms).nodes.find((n) => n.id === "a")?.latency ?? null;
+    expect(at(NOW + LATENCY_STALE_MS)?.points).toEqual([10]);
+    expect(at(NOW + LATENCY_STALE_MS + 1)).toBeNull();
+    // A snapshot built at an earlier time (a paused view) still shows it.
+    expect(at(NOW + 1_000)?.points).toEqual([10]);
+    g.applyLatency(new Map([["a", [slot(1, 20)]]]), NOW + LATENCY_STALE_MS);
+    expect(at(NOW + LATENCY_STALE_MS + 1)?.points).toEqual([20]);
+  });
+
+  it("takes the staleness limit from its options", () => {
+    const g = createGraphState({ latencyStaleMs: 5_000 });
+    g.addServices(["a"]);
+    g.applyLatency(new Map([["a", [slot(1, 10)]]]), NOW);
+    expect(g.buildSnapshot(NOW + 5_000).nodes[0]?.latency).not.toBeNull();
+    expect(g.buildSnapshot(NOW + 5_001).nodes[0]?.latency).toBeNull();
+  });
 });

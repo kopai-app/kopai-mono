@@ -1,6 +1,11 @@
 import type { OtelTracesRow, SearchResult, TracesDataFilter } from "@kopai/sdk";
 import { buildSeedQueries, parseSeed } from "./aggregate-seed.js";
 import type { EngineConfig } from "./config.js";
+import {
+  buildLatencyQueries,
+  latencyTruncated,
+  parseLatency,
+} from "./latency.js";
 import { createGraphState, type GraphState } from "./graph-state.js";
 import { createJoinBuffer, type JoinBuffer } from "./join-buffer.js";
 import { msToNs, nsMinusOne, nsToMs } from "./time.js";
@@ -114,6 +119,7 @@ export class ScanRun {
   private readonly fwdReader: TupleReader;
   private readonly probeReader: TupleReader;
   private seedTruncated = false;
+  private latencyTruncated = false;
   private clientNoPeer = 0;
   private probeSelfCalls = 0;
   private lastSeedMs = 0;
@@ -142,6 +148,7 @@ export class ScanRun {
   private behindMs = 0;
   private nextFwdMs: number;
   private nextSeedMs = Number.POSITIVE_INFINITY;
+  private nextLatencyMs = Number.POSITIVE_INFINITY;
 
   // probes (PD-1)
   private readonly probedTraces = new Set<string>();
@@ -161,6 +168,7 @@ export class ScanRun {
       nodeCap: this.cfg.nodeCap,
       edgeCap: this.cfg.edgeCap,
       windowMs: this.cfg.windowMs,
+      latencyStaleMs: this.cfg.latencyStaleMs,
     });
     this.join = createJoinBuffer({
       cap: this.cfg.joinCap,
@@ -272,6 +280,7 @@ export class ScanRun {
         nodeCapHit: g.nodeCapHit,
         edgesDropped: g.edgesDropped,
         seedTruncated: this.seedTruncated,
+        latencyTruncated: this.latencyTruncated,
       },
       error: this.error,
     };
@@ -561,9 +570,10 @@ export class ScanRun {
     this.nextSeedMs = this.seeded
       ? this.lastSeedMs + this.cfg.seedRefreshMs
       : this.clock.now();
+    this.nextLatencyMs = this.clock.now();
     const always = () => true;
     for (;;) {
-      const due = Math.min(this.nextFwdMs, this.nextSeedMs);
+      const due = Math.min(this.nextFwdMs, this.nextSeedMs, this.nextLatencyMs);
       const wait = due - this.clock.now();
       if (wait > 0) {
         await this.waitWake(wait);
@@ -575,11 +585,67 @@ export class ScanRun {
         this.liveSeedFails = ok ? 0 : this.liveSeedFails + 1;
         this.nextSeedMs = this.clock.now() + this.liveSeedDelayMs();
       }
+      if (this.clock.now() >= this.nextLatencyMs) {
+        await this.fetchLatency();
+        this.nextLatencyMs = this.clock.now() + this.cfg.latencyMs;
+      }
       // R2-2: if no backward page ever arrived (e.g. the scan failed until the
       // budget ran out), choose the hub from live data. A no-op once chosen.
       this.graph.selectHub();
       this.graph.trim(this.clock.now());
       this.onChange();
+    }
+  }
+
+  /**
+   * Node latency: two 5-minute time-series aggregates over one window, one
+   * try per cycle. The window ends when the first request is sent (a pause
+   * can hold it), and the answers are stamped with that time. When a pause
+   * held the second request for more than a refresh interval, both are
+   * fetched again once over a new window. A failure keeps the last good
+   * latency; snapshots drop it once it is `latencyStaleMs` old.
+   */
+  private async fetchLatency(): Promise<void> {
+    const always = () => true;
+    for (let round = 0; round < 2; round++) {
+      const services = await this.attempt(
+        always,
+        async (signal) => {
+          const builtAt = this.clock.now();
+          const q = buildLatencyQueries(builtAt, this.cfg.windowMs);
+          const res = await this.client.queryTracesAggregate(q.services, {
+            signal,
+          });
+          return { builtAt, q, rows: res.data };
+        },
+        1
+      );
+      if (!services) return;
+      let sentAt = services.builtAt;
+      const virtual = await this.attempt(
+        always,
+        (signal) => {
+          sentAt = this.clock.now();
+          return this.client.queryTracesAggregate(services.q.virtual, {
+            signal,
+          });
+        },
+        1
+      );
+      if (!virtual) return;
+      if (round === 0 && sentAt - services.builtAt > this.cfg.latencyMs) {
+        continue;
+      }
+      this.graph.applyLatency(
+        parseLatency(services.rows, virtual.data, {
+          nowMs: services.builtAt,
+          windowMs: this.cfg.windowMs,
+        }),
+        services.builtAt
+      );
+      this.latencyTruncated = latencyTruncated(services.rows, virtual.data);
+      this.onChange();
+      return;
     }
   }
 

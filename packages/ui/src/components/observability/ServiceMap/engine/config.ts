@@ -42,6 +42,34 @@ export const FWD_MAX_PAGES = 20;
 export const VIRTUAL_PER_SOURCE = 20;
 /** Row limit of each seed aggregate; a full result means it was truncated. */
 export const SEED_LIMIT = 10_000;
+/** Latency aggregate refresh interval during the live phase. */
+export const LATENCY_REFRESH_MS = 60_000;
+/**
+ * Latency older than this is dropped from the cards (they show "no timing
+ * yet"): 3 refresh intervals, so one failed refresh keeps the last numbers
+ * and two in a row clear them before the next try.
+ */
+export const LATENCY_STALE_MS = 3 * LATENCY_REFRESH_MS;
+/**
+ * Row limit of each latency aggregate: the query schema's maximum. A time
+ * series has one row per group per bucket (13 over the hour), so this holds
+ * about 770 groups; rows come newest bucket first, so a full result loses
+ * the oldest buckets (the usual level), not the recent ones.
+ */
+export const LATENCY_LIMIT = 10_000;
+/** Width of one latency bucket (epoch-aligned). */
+export const LATENCY_BUCKET_MS = 300_000;
+/** Recent error rate at or above which a node is `failing`. */
+export const FAILING_ERROR_RATE = 0.05;
+/**
+ * …and at least this many failed: 1 failure out of 2 calls is 50 %, but it
+ * is not enough to call a node failing.
+ */
+export const FAILING_MIN_ERRORS = 3;
+/** Recent average must be at least this multiple of the usual one to be `slow`... */
+export const SLOW_RATIO = 1.5;
+/** ...and exceed it by at least this many ms. */
+export const SLOW_MIN_DELTA_MS = 25;
 /** Minutes in a bucket ring: the M window plus the current minute (A7). */
 export const RING_MINUTES = Math.floor(M_MS / 60_000) + 1;
 
@@ -63,6 +91,8 @@ export interface EngineConfig {
   probeReserve: number;
   fwdMaxPages: number;
   virtualPerSource: number;
+  latencyMs: number;
+  latencyStaleMs: number;
 }
 
 export const DEFAULT_CONFIG: Readonly<EngineConfig> = Object.freeze({
@@ -83,4 +113,6 @@ export const DEFAULT_CONFIG: Readonly<EngineConfig> = Object.freeze({
   probeReserve: PROBE_RESERVE,
   fwdMaxPages: FWD_MAX_PAGES,
   virtualPerSource: VIRTUAL_PER_SOURCE,
+  latencyMs: LATENCY_REFRESH_MS,
+  latencyStaleMs: LATENCY_STALE_MS,
 });

@@ -4,7 +4,12 @@ import {
   OptimizedDatasource,
   createOptimizedDatasource,
 } from "./optimized-datasource.js";
-import { otlp, denormalizedSignals, type datasource } from "@kopai/core";
+import {
+  otlp,
+  denormalizedSignals,
+  dataFilterSchemas,
+  type datasource,
+} from "@kopai/core";
 import { initializeDatabase } from "./initialize-database.js";
 import { SqliteDatasourceQueryError } from "./sqlite-datasource-error.js";
 
@@ -2658,6 +2663,73 @@ describe("OptimizedDatasource", () => {
       const summary = result.data[0];
       assertDefined(summary);
       expect(summary.traceId).toBe("trace1");
+    });
+
+    describe("statusCode filter", () => {
+      beforeEach(async () => {
+        // t-ok: a Ok, b Ok. t-b-err: a Ok, b Error. t-a-err: a Error.
+        const mk = (
+          traceId: string,
+          spanId: string,
+          serviceName: string,
+          err: boolean,
+          t: string
+        ) =>
+          insertSpan({
+            traceId,
+            spanId,
+            serviceName,
+            statusCode: err
+              ? otlp.StatusCode.STATUS_CODE_ERROR
+              : otlp.StatusCode.STATUS_CODE_OK,
+            startTimeNanos: t,
+            endTimeNanos: String(BigInt(t) + 1000000n),
+          });
+        await mk("t-ok", "o1", "a", false, "1000000000000000");
+        await mk("t-ok", "o2", "b", false, "1000000000000001");
+        await mk("t-b-err", "b1", "a", false, "2000000000000000");
+        await mk("t-b-err", "b2", "b", true, "2000000000000001");
+        await mk("t-a-err", "a1", "a", true, "3000000000000000");
+      });
+
+      const ids = async (
+        f: Partial<Parameters<typeof readDs.getTraceSummaries>[0]>
+      ) =>
+        (
+          await readDs.getTraceSummaries({
+            limit: 20,
+            sortOrder: "ASC",
+            ...f,
+          })
+        ).data.map((r) => r.traceId);
+
+      it("returns only traces containing an error span", async () => {
+        expect(await ids({ statusCode: "Error" })).toEqual([
+          "t-b-err",
+          "t-a-err",
+        ]);
+      });
+
+      it("combines with serviceName on the same span", async () => {
+        expect(await ids({ statusCode: "Error", serviceName: "a" })).toEqual([
+          "t-a-err",
+        ]);
+      });
+
+      it("leaves results unchanged without the filter", async () => {
+        expect(await ids({})).toEqual(["t-ok", "t-b-err", "t-a-err"]);
+      });
+
+      it("accepts only the stored status names", () => {
+        const schema = dataFilterSchemas.traceSummariesFilterSchema;
+        for (const statusCode of ["Unset", "Ok", "Error"]) {
+          expect(schema.safeParse({ statusCode }).success).toBe(true);
+        }
+        // The stores compare exactly, so another case would match nothing.
+        for (const statusCode of ["ERROR", "error", "OK", ""]) {
+          expect(schema.safeParse({ statusCode }).success).toBe(false);
+        }
+      });
     });
 
     it("filters by spanName", async () => {

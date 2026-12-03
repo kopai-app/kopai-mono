@@ -1,4 +1,5 @@
 import z from "zod";
+import { STATUS_CODE_NAMES } from "./kopai-query-compiler.js";
 
 /**
  * String containing a non-negative integer expressed in nanoseconds.
@@ -47,7 +48,10 @@ export const tracesDataFilterSchema = z.object({
     .describe(
       "Type of span (INTERNAL, SERVER, CLIENT, PRODUCER, CONSUMER). Used to identify relationships between spans."
     ),
-  statusCode: z.string().optional().describe("Status code (UNSET, OK, ERROR)."),
+  statusCode: z
+    .string()
+    .optional()
+    .describe("Status code, exactly as stored: Unset, Ok, Error."),
   scopeName: z
     .string()
     .optional()
@@ -318,6 +322,12 @@ export type MetricsDataFilter = z.infer<typeof metricsDataFilterBaseSchema>;
 export const traceSummariesFilterSchema = z.object({
   serviceName: z.string().optional(),
   spanName: z.string().optional(),
+  statusCode: z
+    .enum(STATUS_CODE_NAMES)
+    .optional()
+    .describe(
+      "Span-level filter: only traces that contain a span with this status code, matched together with the other span-level filters (serviceName, spanName, attributes) on the same span."
+    ),
   timestampMin: nanosStringSchema.optional(),
   timestampMax: nanosStringSchema.optional(),
   durationMin: nanosStringSchema.optional(),

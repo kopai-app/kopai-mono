@@ -56,6 +56,10 @@ export function buildTraceSummariesQuery(
     spanConditions.push("SpanName = {spanName:String}");
     params.spanName = filter.spanName;
   }
+  if (filter.statusCode) {
+    spanConditions.push("StatusCode = {statusCode:String}");
+    params.statusCode = filter.statusCode;
+  }
   if (filter.spanAttributes) {
     let i = 0;
     for (const [key, value] of Object.entries(filter.spanAttributes)) {

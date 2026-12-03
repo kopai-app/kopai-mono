@@ -1,13 +1,11 @@
-/** Viewport helpers for layout D (PR §5.5): fit rule, level of detail, truncation. */
+/** Viewport helpers for layout D (PR §5.5): fit rule and card level of detail. */
 import {
+  CARD_DETAIL_MIN_ZOOM,
   FIT_PAD_X,
   FIT_PAD_Y,
   HUB_ZOOM,
-  LABEL_MIN_PX,
-  LABEL_PX,
   MIN_FIT_SCALE,
   MIN_ZOOM_FLOOR,
-  NAME_MAX,
 } from "./constants.js";
 import type { Bounds, Point } from "./layout-d.js";
 
@@ -79,12 +77,7 @@ export function initialViewport(
   };
 }
 
-/** Labels hide when they would render below 7.5 px. */
-export function labelsVisible(zoom: number): boolean {
-  return LABEL_PX * zoom >= LABEL_MIN_PX;
-}
-
-/** Cuts names longer than 20 characters and appends "…". */
-export function truncateName(name: string): string {
-  return name.length > NAME_MAX ? name.slice(0, NAME_MAX) + "…" : name;
+/** Cards show their numbers at this zoom; below it, only the name. */
+export function cardDetailVisible(zoom: number): boolean {
+  return zoom >= CARD_DETAIL_MIN_ZOOM;
 }

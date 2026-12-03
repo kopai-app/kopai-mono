@@ -15,8 +15,7 @@ import {
   type FixtureFrame,
   type FixtureName,
 } from "./fixtures.js";
-import { LANE, ROW, TRAY_COL, TRAY_ROW } from "./constants.js";
-import { truncateName } from "./viewport.js";
+import { LANE, ROW, TRAY_COL, TRAY_GAP, TRAY_ROW } from "./constants.js";
 
 /**
  * Node moves recorded from this implementation (Q19 reservation). The test
@@ -128,9 +127,9 @@ describe("updateLayout: fixtures", () => {
       expect(r.tray.band).not.toBeNull();
       expectComplete(frames[i] as FixtureFrame, r);
     });
-    // tray sits below every reserved row
+    // tray sits directly under the hub row
     const t = rs[0]?.tray.positions.get("nightly-export") as Point;
-    expect(t.y).toBeGreaterThan(((rs[0]?.state?.hi ?? 0) + 1) * ROW);
+    expect(t.y).toBe(ROW + TRAY_GAP);
   });
 
   it("chain15: mid-chain hub, callers at negative columns, callees at positive", () => {
@@ -234,16 +233,11 @@ describe("updateLayout: fixtures", () => {
     expect(countNodeMoves(rs.map((x) => x.positions))).toBe(0);
   });
 
-  it("longNames: names over 60 chars lay out and truncate to ≤ 21 chars with …", () => {
+  it("longNames: names over 60 chars lay out (the card cuts them with CSS)", () => {
     const { frames, rs } = run("longNames");
     rs.forEach((r, i) => expectComplete(frames[i] as FixtureFrame, r));
     for (const n of frames[0]?.nodes ?? []) {
-      const name = n.label ?? n.id;
-      expect(name.length).toBeGreaterThan(60);
-      const t = truncateName(name);
-      expect(t.length).toBeLessThanOrEqual(21);
-      expect(t.endsWith("…")).toBe(true);
-      expect(name.startsWith(t.slice(0, -1))).toBe(true);
+      expect((n.label ?? n.id).length).toBeGreaterThan(60);
     }
   });
 });
@@ -416,5 +410,82 @@ describe("node-move baseline (mock-up runChecks)", () => {
     ]);
     expect(countNodeMoves([a, b])).toBe(0);
     expect(countNodeMoves([a, b, c])).toBe(2);
+  });
+});
+
+describe("updateLayout: tray follows the lowest row in use", () => {
+  const g = (
+    nodes: string[],
+    edges: [string, string][]
+  ): Parameters<typeof updateLayout>[1] => ({
+    nodes: nodes.map((id, i) => ({ id, spans: 1000 - i })),
+    edges: edges.map(([source, target]) => ({ source, target, calls: 10 })),
+    hub: "hub",
+  });
+
+  it("a hub, one callee and two unconnected services: tray starts at ROW + TRAY_GAP", () => {
+    const r = updateLayout(null, g(["hub", "a", "u1", "u2"], [["hub", "a"]]));
+    expect(r.state?.tray.top).toBe(ROW + TRAY_GAP);
+    expect(r.tray.count).toBe(2);
+    for (const p of r.tray.positions.values()) {
+      expect(p.y).toBe(ROW + TRAY_GAP);
+    }
+    expect(r.trayShift).toBe(0);
+  });
+
+  it("moves every tray node down by the reported trayShift when a lower row is used", () => {
+    const base = ["hub", "a", "u1", "u2"];
+    const r1 = updateLayout(null, g(base, [["hub", "a"]]));
+    // many callees of the hub fill column 1 so some take rows below 0
+    const more = Array.from({ length: 5 }, (_, i) => `b${i}`);
+    const r2 = updateLayout(
+      r1.state,
+      g(
+        [...base, ...more],
+        [["hub", "a"], ...more.map((m): [string, string] => ["hub", m])]
+      )
+    );
+    let maxRow = 0;
+    for (const s of r2.state?.slots.values() ?? [])
+      maxRow = Math.max(maxRow, s.r);
+    expect(maxRow).toBeGreaterThanOrEqual(1);
+    expect(r2.state?.tray.top).toBe((maxRow + 1) * ROW + TRAY_GAP);
+    expect(r2.trayShift).toBe(maxRow * ROW + 0);
+    expect(r2.trayShift).toBeGreaterThan(0);
+    for (const id of ["u1", "u2"]) {
+      const p = r1.tray.positions.get(id) as Point;
+      const q = r2.tray.positions.get(id) as Point;
+      expect(q.x).toBe(p.x);
+      expect(q.y).toBe(p.y + r2.trayShift);
+    }
+    const b1 = r1.tray.band as NonNullable<typeof r1.tray.band>;
+    const b2 = r2.tray.band as NonNullable<typeof r2.tray.band>;
+    expect(b2.y).toBe(b1.y + r2.trayShift);
+  });
+
+  it("trayShift is 0 when nothing lower was used", () => {
+    const base = ["hub", "a", "u1", "u2"];
+    const r1 = updateLayout(null, g(base, [["hub", "a"]]));
+    const r2 = updateLayout(r1.state, g([...base, "u3"], [["hub", "a"]]));
+    expect(r2.trayShift).toBe(0);
+    expect(r2.state?.tray.top).toBe(r1.state?.tray.top);
+    const r3 = updateLayout(r2.state, g([...base, "u3"], [["hub", "a"]]));
+    expect(r3.trayShift).toBe(0);
+  });
+
+  it("does not mutate prev", () => {
+    const r1 = updateLayout(null, g(["hub", "a", "u1"], [["hub", "a"]]));
+    const copy = structuredClone(r1.state);
+    updateLayout(
+      r1.state,
+      g(
+        ["hub", "a", "u1", "c"],
+        [
+          ["hub", "a"],
+          ["hub", "c"],
+        ]
+      )
+    );
+    expect(r1.state).toEqual(copy);
   });
 });

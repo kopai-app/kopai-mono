@@ -9,6 +9,7 @@ import {
   __resetSessionsForTests,
   absoluteBaseUrl,
   acquire,
+  detailsOf,
   IDLE_STOP_MS,
   RELEASE_GRACE_MS,
   stableJson,
@@ -59,10 +60,18 @@ vi.mock("../worker/create-worker.js", () => ({
 // ------------------------------------------------------------ fake client
 
 function mockClient() {
-  const counts = { services: 0, aggregate: 0, search: 0, backward: 0 };
+  const counts = {
+    services: 0,
+    aggregate: 0,
+    latency: 0,
+    search: 0,
+    backward: 0,
+  };
   const client = {
-    queryTracesAggregate: vi.fn(async () => {
-      counts.aggregate++;
+    queryTracesAggregate: vi.fn(async (q: { output?: { type?: string } }) => {
+      // Seed aggregates are counted apart from the live latency refresh.
+      if (q.output?.type === "timeSeries") counts.latency++;
+      else counts.aggregate++;
       return { data: [] };
     }),
     searchTracesPage: vi.fn(async (f: { sortOrder?: string }) => {
@@ -541,6 +550,123 @@ describe("fallback to the in-process engine", () => {
     await flush();
     expect(h.transport()).toBe("in-process");
     expect(FakeWorker.instances).toHaveLength(0);
+  });
+});
+
+// --------------------------------------------------------------- details
+
+describe("node details", () => {
+  const req = { service: "api", basis: "requests" as const };
+  const NULLS = { p95Ms: null, operations: null };
+
+  function detailsMsgs(w: FakeWorker) {
+    return w.posted.flatMap((m) => (m.type === "details" ? [m] : []));
+  }
+
+  it("in-process: the request reaches the session's client", async () => {
+    const { client } = mockClient();
+    const h = acquire({ client });
+    const d = await h.details(req);
+    expect(d).toEqual({ p95Ms: null, operations: [] });
+    const calls = (
+      client.queryTracesAggregate as unknown as ReturnType<typeof vi.fn>
+    ).mock.calls.filter(
+      (c) => (c[0] as { dimensions?: unknown[] }).dimensions?.[0] === "SpanName"
+    );
+    expect(calls).toHaveLength(1);
+    expect(await detailsOf({ client }, req)).toEqual(d);
+  });
+
+  it("detailsOf without a session gives null numbers", async () => {
+    const { client } = mockClient();
+    expect(await detailsOf({ client }, req)).toEqual(NULLS);
+  });
+
+  it("worker: posts with a fresh id and resolves on the matching answer", async () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const h = acquire({ baseUrl: "/" });
+    await flush();
+    const w = FakeWorker.instances[0]!;
+    const a = h.details(req);
+    const b = h.details({ service: "web", basis: "outgoing" });
+    const [ma, mb] = detailsMsgs(w);
+    expect(ma!.id).not.toBe(mb!.id);
+    w.emit({
+      type: "details",
+      id: mb!.id,
+      details: { p95Ms: 2, operations: [] },
+    });
+    w.emit({
+      type: "details",
+      id: ma!.id,
+      details: { p95Ms: 1, operations: null },
+    });
+    expect(await a).toEqual({ p95Ms: 1, operations: null });
+    expect(await b).toEqual({ p95Ms: 2, operations: [] });
+  });
+
+  it("a request made before the worker attaches is sent after the init", async () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    let attach!: () => void;
+    createWorker.impl = () =>
+      new Promise((r) => {
+        attach = () => r(new FakeWorker() as unknown as Worker);
+      });
+    const h = acquire({ baseUrl: "/" });
+    const p = h.details(req);
+    expect(FakeWorker.instances).toHaveLength(0);
+    attach();
+    await flush();
+    const w = FakeWorker.instances[0]!;
+    expect(w.types()).toEqual(["init", "details"]);
+    const [m] = detailsMsgs(w);
+    w.emit({
+      type: "details",
+      id: m!.id,
+      details: { p95Ms: 7, operations: [] },
+    });
+    expect(await p).toEqual({ p95Ms: 7, operations: [] });
+  });
+
+  it("a worker that dies: pending and waiting requests re-run in-process", async () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const body = url.endsWith("/signals/services")
+          ? { services: [] }
+          : url.endsWith("/aggregate")
+            ? { data: [] }
+            : { data: [], nextCursor: null };
+        return new Response(JSON.stringify(body), { status: 200 });
+      })
+    );
+    const h = acquire({ baseUrl: "/" });
+    await flush();
+    const p = h.details(req);
+    FakeWorker.instances[0]!.emit({ type: "fatal", message: "boom" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.transport()).toBe("in-process");
+    expect(await p).toEqual({ p95Ms: null, operations: [] });
+    expect(await h.details(req)).toEqual({ p95Ms: null, operations: [] });
+  });
+
+  it("dispose resolves every pending request with null numbers", async () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const h = acquire({ baseUrl: "/" });
+    await flush();
+    const sent = h.details(req);
+    __resetSessionsForTests();
+    expect(await sent).toEqual(NULLS);
+  });
+
+  it("dispose resolves a request still waiting for the worker", async () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    createWorker.impl = () => new Promise(() => {});
+    const h = acquire({ baseUrl: "/" });
+    const waiting = h.details(req);
+    __resetSessionsForTests();
+    expect(await waiting).toEqual(NULLS);
   });
 });
 

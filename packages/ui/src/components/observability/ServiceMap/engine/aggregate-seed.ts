@@ -15,6 +15,38 @@ type AggregateRow = kopaiQuery.KopaiAggregateRow;
 /** Result key of the `{container:"SpanAttributes", key:"peer.service"}` dimension. */
 export const PEER_SERVICE_KEY = "SpanAttributes.peer.service";
 
+/** Dimensions of the virtual-edge aggregate: the service plus every peer attribute. */
+export const EDGE_DIMENSIONS: kopaiQuery.TraceAggregateQuery["dimensions"] = [
+  "service.name",
+  { container: "SpanAttributes", key: "peer.service" },
+  "db.system.name",
+  "db.namespace",
+  "messaging.system",
+  "messaging.destination.name",
+  "messaging.operation.type",
+  "server.address",
+  "server.port",
+];
+
+/** The Client/Producer filter of the virtual-edge aggregate. */
+export const EDGE_FILTERS: kopaiQuery.TraceAggregateQuery["filters"] = [
+  { column: "SpanKind", op: "in", values: ["Client", "Producer"] },
+];
+
+/** Reads the peer attributes of a virtual-edge aggregate row. */
+export function peerAttrsOf(row: AggregateRow): PeerAttrs {
+  return {
+    peerService: str(row[PEER_SERVICE_KEY]),
+    dbSystem: str(row["db.system.name"]),
+    dbNamespace: str(row["db.namespace"]),
+    messagingSystem: str(row["messaging.system"]),
+    messagingDestination: str(row["messaging.destination.name"]),
+    messagingOperation: str(row["messaging.operation.type"]),
+    serverAddress: str(row["server.address"]),
+    serverPort: str(row["server.port"]),
+  };
+}
+
 export interface SeedQueries {
   nodes: kopaiQuery.TraceAggregateQuery;
   edges: kopaiQuery.TraceAggregateQuery;
@@ -51,19 +83,8 @@ export function buildSeedQueries(
       signal: "traces",
       mode: "aggregate",
       timeDimension,
-      filters: [
-        { column: "SpanKind", op: "in", values: ["Client", "Producer"] },
-      ],
-      dimensions: [
-        "service.name",
-        { container: "SpanAttributes", key: "peer.service" },
-        "db.system.name",
-        "db.namespace",
-        "messaging.system",
-        "messaging.destination.name",
-        "messaging.operation.type",
-        "server.address",
-      ],
+      filters: EDGE_FILTERS,
+      dimensions: EDGE_DIMENSIONS,
       measures: [
         { op: "COUNT", as: "calls" },
         { op: "ERROR_RATE", as: "errRate" },
@@ -145,15 +166,7 @@ export function parseSeed(
     const service = str(row["service.name"]);
     if (!service) continue;
     const calls = num(row.calls);
-    const attrs: PeerAttrs = {
-      peerService: str(row[PEER_SERVICE_KEY]),
-      dbSystem: str(row["db.system.name"]),
-      dbNamespace: str(row["db.namespace"]),
-      messagingSystem: str(row["messaging.system"]),
-      messagingDestination: str(row["messaging.destination.name"]),
-      messagingOperation: str(row["messaging.operation.type"]),
-      serverAddress: str(row["server.address"]),
-    };
+    const attrs = peerAttrsOf(row);
     const r = classifyPeer(attrs, known);
     if (r.type === "no-peer") {
       clientNoPeer += calls;

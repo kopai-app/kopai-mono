@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { initialViewport, labelsVisible, truncateName } from "./viewport.js";
+import { cardDetailVisible, initialViewport } from "./viewport.js";
 import { layoutFrames, type LayoutResult } from "./layout-d.js";
 import { fixtureFrames } from "./fixtures.js";
 import { FIT_PAD_X, FIT_PAD_Y } from "./constants.js";
@@ -61,24 +61,10 @@ describe("initialViewport", () => {
   });
 });
 
-describe("labelsVisible", () => {
-  it("hides labels that would render below 7.5 px", () => {
-    expect(labelsVisible(0.6)).toBe(false);
-    expect(labelsVisible(0.7)).toBe(true);
-    expect(labelsVisible(1)).toBe(true);
-    expect(labelsVisible(7.5 / 11.5)).toBe(true);
-  });
-});
-
-describe("truncateName", () => {
-  it("keeps names of up to 20 characters", () => {
-    expect(truncateName("checkout")).toBe("checkout");
-    expect(truncateName("a".repeat(20))).toBe("a".repeat(20));
-  });
-
-  it("cuts longer names to 20 characters plus …", () => {
-    const t = truncateName("notifications-worker-eu-west-1");
-    expect(t).toBe("notifications-worker…");
-    expect(t).toHaveLength(21);
+describe("cardDetailVisible", () => {
+  it("shows the timing line from zoom 0.55 up", () => {
+    expect(cardDetailVisible(0.5)).toBe(false);
+    expect(cardDetailVisible(0.55)).toBe(true);
+    expect(cardDetailVisible(1)).toBe(true);
   });
 });

@@ -231,6 +231,11 @@ export interface MockHandlers {
     which: "nodes" | "edges",
     q: kopaiQuery.TraceAggregateQuery
   ) => AggRow[];
+  /** Rows for the two 5-minute latency aggregates (time series). */
+  latency?: (
+    which: "services" | "virtual",
+    q: kopaiQuery.TraceAggregateQuery
+  ) => AggRow[];
   /** Backward DESC pages of the main scan (no serviceName). */
   backward?: (
     f: TracesDataFilter,
@@ -307,6 +312,10 @@ export function createMockClient(
       opts?: RequestOptions
     ) {
       return track("queryTracesAggregate", q, opts, () => {
+        if (q.output?.type === "timeSeries") {
+          const which = q.filters?.length ? "virtual" : "services";
+          return { data: h.latency?.(which, q) ?? [] };
+        }
         const which = q.filters?.length ? "edges" : "nodes";
         return { data: h.seed?.(which, q) ?? [] };
       });
@@ -337,6 +346,15 @@ export function createMockClient(
 export function filterOf(call: RecordedCall): TracesDataFilter {
   return call.arg as TracesDataFilter;
 }
+
+/** A latency aggregate (5-minute time series), as opposed to a seed aggregate. */
+export const isLatencyAgg = (c: RecordedCall) =>
+  c.method === "queryTracesAggregate" &&
+  (c.arg as kopaiQuery.TraceAggregateQuery).output?.type === "timeSeries";
+
+/** A seed aggregate (summary output). */
+export const isSeedAgg = (c: RecordedCall) =>
+  c.method === "queryTracesAggregate" && !isLatencyAgg(c);
 
 export const isBackward = (c: RecordedCall) =>
   c.method === "searchTracesPage" &&

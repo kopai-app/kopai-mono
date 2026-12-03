@@ -31,6 +31,8 @@ export interface TraceSearchFilters {
   service?: string;
   operation?: string;
   tags?: string;
+  /** Only traces with a failed span (of the service, if one is chosen). */
+  errorsOnly?: boolean;
   lookback?: string;
   minDuration?: string;
   maxDuration?: string;
@@ -91,6 +93,7 @@ const EMPTY_FILTERS: SearchFormValues = {
   service: "",
   operation: "",
   tags: "",
+  errorsOnly: false,
   lookback: "",
   minDuration: "",
   maxDuration: "",
@@ -141,6 +144,7 @@ export function TraceSearch({
       service: values.service || undefined,
       operation: values.operation || undefined,
       tags: values.tags || undefined,
+      errorsOnly: values.errorsOnly || undefined,
       lookback: values.lookback || undefined,
       minDuration: values.minDuration || undefined,
       maxDuration: values.maxDuration || undefined,

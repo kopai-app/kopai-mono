@@ -165,6 +165,47 @@ describe("worker shell handleMessage", () => {
     expect(snapshots().filter((s) => s.seq === 1)).toHaveLength(1);
   });
 
+  it("answers a details request through the init client; before init it answers null numbers", async () => {
+    const calls = stubFetch();
+    const before = fakeScope();
+    scopes.push(before.scope);
+    handleMessage(before.scope, {
+      type: "details",
+      id: 4,
+      request: { service: "api", basis: "requests" },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(before.posted).toEqual([
+      { type: "details", id: 4, details: { p95Ms: null, operations: null } },
+    ]);
+    expect(calls).toHaveLength(0);
+
+    const { scope, posted } = init({ baseUrl: "http://kopai.test" });
+    handleMessage(scope, {
+      type: "details",
+      id: 9,
+      request: { service: "api", basis: "calls" },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(posted).toContainEqual({
+      type: "details",
+      id: 9,
+      details: { p95Ms: null, operations: null },
+    });
+    handleMessage(scope, {
+      type: "details",
+      id: 10,
+      request: { service: "api", basis: "requests" },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const answer = posted.find((m) => m.type === "details" && m.id === 10);
+    expect(answer).toEqual({
+      type: "details",
+      id: 10,
+      details: { p95Ms: null, operations: [] },
+    });
+  });
+
   it("ignores stray messages and commands before init", () => {
     const calls = stubFetch();
     const { scope, posted } = fakeScope();
@@ -201,6 +242,11 @@ describe("protocol", () => {
     expect(isMainToWorker({ type: "init" })).toBe(false);
     expect(isMainToWorker({ type: "resume" })).toBe(true);
     expect(isMainToWorker({ type: "restart" })).toBe(false);
+    const request = { service: "api", basis: "requests" };
+    expect(isMainToWorker({ type: "details", id: 1, request })).toBe(true);
+    expect(isMainToWorker({ type: "details", id: "1", request })).toBe(false);
+    expect(isMainToWorker({ type: "details", id: 1 })).toBe(false);
+    expect(isMainToWorker({ type: "details", id: 1, request: {} })).toBe(false);
     expect(isMainToWorker(undefined)).toBe(false);
     expect(isMainToWorker("pause")).toBe(false);
   });

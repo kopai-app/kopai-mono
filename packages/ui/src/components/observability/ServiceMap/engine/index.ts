@@ -57,3 +57,11 @@ export {
   type ServiceMapEngine,
   type ServiceMapEngineOptions,
 } from "./engine.js";
+export {
+  fetchNodeDetails,
+  NO_DETAILS,
+  type NodeDetails,
+  type NodeDetailsOptions,
+  type NodeDetailsRequest,
+  type NodeOperation,
+} from "./details.js";

@@ -11,7 +11,13 @@ import {
   vi,
 } from "vitest";
 import { createElement } from "react";
-import { render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { observabilityCatalog, type KopaiClient } from "@kopai/ui-core";
 import type { kopaiQuery } from "@kopai/core";
 import { DynamicDashboard, type UITree } from "../DynamicDashboard/index.js";
@@ -131,29 +137,31 @@ describe("ServiceMap dashboard tile", () => {
     expect(client.queryTracesAggregate).toHaveBeenCalled();
     // No dataSource: the renderer never asked the client for tile data.
     expect(client.query).not.toHaveBeenCalled();
-    const canvas = container.querySelector<HTMLElement>(".sm-canvas")!;
-    expect(canvas.style.height).toBe(`${DASHBOARD_MAP_HEIGHT}px`);
-    // Not clickable in a dashboard (no onServiceClick).
-    expect(
-      screen
-        .getByTestId("sm-node-checkout")
-        .classList.contains("cursor-pointer")
-    ).toBe(false);
+    const body = container.querySelector<HTMLElement>(".sm-body")!;
+    expect(body.style.height).toBe(`${DASHBOARD_MAP_HEIGHT}px`);
+    // A dashboard passes no handlers: a card still opens its details, but
+    // the panel has no button that leaves the page's current view.
+    fireEvent.click(screen.getByTestId("sm-node-checkout"));
+    const panel = within(await screen.findByTestId("sm-details-panel"));
+    expect(panel.getByText("checkout")).toBeTruthy();
+    for (const name of ["Traces", "Failing traces", "Logs", "Metrics"]) {
+      expect(panel.queryByRole("button", { name })).toBeNull();
+    }
   });
 
   it("uses the tree's height, raised to the minimum", async () => {
     const { container, unmount } = renderDashboard(sdkClient(), tree(360));
     await screen.findByTestId("sm-node-checkout", {}, WAIT);
-    expect(
-      container.querySelector<HTMLElement>(".sm-canvas")!.style.height
-    ).toBe("360px");
+    expect(container.querySelector<HTMLElement>(".sm-body")!.style.height).toBe(
+      "360px"
+    );
     unmount();
     __resetSessionsForTests();
 
     const small = renderDashboard(sdkClient(), tree(50));
     await screen.findByTestId("sm-node-checkout", {}, WAIT);
     expect(
-      small.container.querySelector<HTMLElement>(".sm-canvas")!.style.height
+      small.container.querySelector<HTMLElement>(".sm-body")!.style.height
     ).toBe(`${DASHBOARD_MAP_MIN_HEIGHT}px`);
   });
 });
