@@ -1,6 +1,7 @@
 import type { OtelTracesRow, SearchResult, TracesDataFilter } from "@kopai/sdk";
 import { buildSeedQueries, parseSeed } from "./aggregate-seed.js";
 import type { EngineConfig } from "./config.js";
+import { buildLatencyQueries, parseLatency } from "./latency.js";
 import { createGraphState, type GraphState } from "./graph-state.js";
 import { createJoinBuffer, type JoinBuffer } from "./join-buffer.js";
 import { msToNs, nsMinusOne, nsToMs } from "./time.js";
@@ -142,6 +143,7 @@ export class ScanRun {
   private behindMs = 0;
   private nextFwdMs: number;
   private nextSeedMs = Number.POSITIVE_INFINITY;
+  private nextLatencyMs = Number.POSITIVE_INFINITY;
 
   // probes (PD-1)
   private readonly probedTraces = new Set<string>();
@@ -561,9 +563,10 @@ export class ScanRun {
     this.nextSeedMs = this.seeded
       ? this.lastSeedMs + this.cfg.seedRefreshMs
       : this.clock.now();
+    this.nextLatencyMs = this.clock.now();
     const always = () => true;
     for (;;) {
-      const due = Math.min(this.nextFwdMs, this.nextSeedMs);
+      const due = Math.min(this.nextFwdMs, this.nextSeedMs, this.nextLatencyMs);
       const wait = due - this.clock.now();
       if (wait > 0) {
         await this.waitWake(wait);
@@ -575,12 +578,46 @@ export class ScanRun {
         this.liveSeedFails = ok ? 0 : this.liveSeedFails + 1;
         this.nextSeedMs = this.clock.now() + this.liveSeedDelayMs();
       }
+      if (this.clock.now() >= this.nextLatencyMs) {
+        await this.fetchLatency();
+        this.nextLatencyMs = this.clock.now() + this.cfg.latencyMs;
+      }
       // R2-2: if no backward page ever arrived (e.g. the scan failed until the
       // budget ran out), choose the hub from live data. A no-op once chosen.
       this.graph.selectHub();
       this.graph.trim(this.clock.now());
       this.onChange();
     }
+  }
+
+  /**
+   * Node latency: two 5-minute time-series aggregates, one try per cycle. A
+   * failure keeps the last good latency; the next cycle tries again.
+   */
+  private async fetchLatency(): Promise<void> {
+    const builtAt = this.clock.now();
+    const q = buildLatencyQueries(builtAt, this.cfg.windowMs);
+    const always = () => true;
+    const services = await this.attempt(
+      always,
+      (signal) => this.client.queryTracesAggregate(q.services, { signal }),
+      1
+    );
+    if (!services) return;
+    const virtual = await this.attempt(
+      always,
+      (signal) => this.client.queryTracesAggregate(q.virtual, { signal }),
+      1
+    );
+    if (!virtual) return;
+    this.graph.applyLatency(
+      parseLatency(services.data, virtual.data, {
+        nowMs: builtAt,
+        windowMs: this.cfg.windowMs,
+      }),
+      builtAt
+    );
+    this.onChange();
   }
 
   /** Wait before the next live seed refresh: 30 s, 60 s … up to seedRefreshMs after failures. */

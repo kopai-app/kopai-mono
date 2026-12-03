@@ -1,8 +1,10 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
+import type { NodeDetails, NodeDetailsRequest } from "../engine/details.js";
 import type { ServiceMapClient, ServiceMapSnapshot } from "../engine/types.js";
 import type { LayoutSlot } from "../components/ServiceMap.js";
 import {
   acquire,
+  detailsOf,
   peekLayoutSlot,
   peekSnapshot,
   retrySession,
@@ -24,6 +26,8 @@ export interface UseServiceMapResult {
   snapshot: ServiceMapSnapshot | null;
   /** Retries a failed request now instead of waiting for the backoff. */
   retry(): void;
+  /** Extra numbers about one service node, fetched on demand. */
+  details(request: NodeDetailsRequest): Promise<NodeDetails>;
   /** The session's layout cache (undefined before the session exists). */
   layoutSlot: LayoutSlot | undefined;
 }
@@ -66,7 +70,11 @@ export function useServiceMap(
   const getSnapshot = useCallback(() => peekSnapshot(opts), [opts]);
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, () => null);
   const retry = useCallback(() => retrySession(opts), [opts]);
+  const details = useCallback(
+    (request: NodeDetailsRequest) => detailsOf(opts, request),
+    [opts]
+  );
   // Read after the snapshot: a session that has a snapshot exists already.
   const layoutSlot = snapshot ? peekLayoutSlot(opts) : undefined;
-  return { snapshot, retry, layoutSlot };
+  return { snapshot, retry, details, layoutSlot };
 }

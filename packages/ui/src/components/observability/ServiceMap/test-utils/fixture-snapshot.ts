@@ -5,8 +5,11 @@
  */
 import { M_MS, SCAN_MAX_REQUESTS } from "../engine/config.js";
 import { edgeId } from "../engine/graph-state.js";
+import { summarizeLatency, type LatencySeries } from "../engine/latency.js";
 import type {
   Diagnostics,
+  NodeKind,
+  NodeLatency,
   ScanState,
   ServiceMapSnapshot,
 } from "../engine/types.js";
@@ -42,6 +45,45 @@ export interface FixtureSnapshotOptions {
   diagnostics?: Partial<Diagnostics>;
   error?: string | null;
   seq?: number;
+  /**
+   * Give every active node a deterministic latency series (13 buckets).
+   * Nodes listed in `slow` step up ~8× in the last two buckets; nodes in
+   * `failing` error on 12 % of their recent calls. Default: no latency.
+   */
+  latency?: { slow?: Iterable<string>; failing?: Iterable<string> };
+}
+
+/** Typical duration (ms) by kind, before per-node jitter. */
+const BASE_MS: Record<NodeKind, number> = {
+  service: 120,
+  database: 9,
+  messaging: 4,
+  external: 260,
+};
+
+/**
+ * A deterministic latency for one node: 13 five-minute buckets of 100 calls
+ * around a per-node base, summarised exactly as the engine does it.
+ */
+export function fixtureLatency(
+  id: string,
+  kind: NodeKind,
+  mode: "ok" | "slow" | "failing" = "ok"
+): NodeLatency {
+  let seed = 7;
+  for (const ch of id) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+  const r = rng(seed);
+  const base = BASE_MS[kind] * (0.4 + r() * 1.6);
+  const series: LatencySeries = Array.from({ length: 13 }, (_, i) => {
+    const recent = i >= 11;
+    const step = mode === "slow" && recent ? 8 + r() * 3 : 1;
+    const avg = base * step * (0.85 + r() * 0.3);
+    const calls = 100;
+    const errors = mode === "failing" && recent ? 12 : 0;
+    return { calls, durMs: avg * calls, errors };
+  });
+  series.basis = kind === "service" ? "requests" : "calls";
+  return summarizeLatency(series);
 }
 
 /** One engine snapshot from one fixture frame. */
@@ -51,6 +93,16 @@ export function fixtureSnapshot(
 ): ServiceMapSnapshot {
   const inactive = new Set(opts.inactive ?? []);
   const kind = new Map(frame.nodes.map((n) => [n.id, n.kind]));
+  const slow = new Set(opts.latency?.slow ?? []);
+  const failing = new Set(opts.latency?.failing ?? []);
+  const latencyOf = (n: FixtureNode): NodeLatency | null =>
+    opts.latency && !inactive.has(n.id)
+      ? fixtureLatency(
+          n.id,
+          n.kind,
+          failing.has(n.id) ? "failing" : slow.has(n.id) ? "slow" : "ok"
+        )
+      : null;
   const nodes = frame.nodes.map((n: FixtureNode) => ({
     id: n.id,
     label: n.label ?? n.id,
@@ -58,6 +110,7 @@ export function fixtureSnapshot(
     spans: n.spans,
     errorRate: n.errorRate ?? 0,
     active: !inactive.has(n.id),
+    latency: latencyOf(n),
   }));
   const edges = frame.edges
     .filter((e) => e.source !== e.target)
@@ -66,7 +119,7 @@ export function fixtureSnapshot(
       source: e.source,
       target: e.target,
       calls: e.calls,
-      errors: 0,
+      errors: failing.has(e.target) ? Math.round(e.calls * 0.12) : 0,
       active: !inactive.has(e.source) && !inactive.has(e.target),
       virtual:
         kind.get(e.source) !== "service" || kind.get(e.target) !== "service",

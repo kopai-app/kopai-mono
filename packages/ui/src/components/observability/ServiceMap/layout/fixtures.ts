@@ -443,6 +443,37 @@ export function shop(): Fixture {
   };
 }
 
+/**
+ * A map in two parts, as a quiet local setup shows it: the hub calls one
+ * local port, and a second service with its queues and an external API has
+ * no known link to the hub yet, so all four wait in the tray. The tray
+ * service calls each of the other three directly.
+ */
+export function splitShop(): Fixture {
+  const v = (id: string, kind: NodeKind, label: string): FixtureNode => ({
+    id,
+    kind,
+    spans: 0,
+    label,
+  });
+  return {
+    nodes: [
+      svc("web-ui", 12),
+      svc("payment-service", 6),
+      v("ext:localhost:8081", "external", "localhost:8081"),
+      v("mq:rabbitmq", "messaging", "rabbitmq"),
+      v("mq:shop.events", "messaging", "shop.events (rabbitmq)"),
+      v("ext:api.frankfurter.dev", "external", "api.frankfurter.dev"),
+    ],
+    edges: [
+      edge("web-ui", "ext:localhost:8081", 7, 1),
+      edge("payment-service", "mq:rabbitmq", 2, 1),
+      edge("payment-service", "mq:shop.events", 2, 1),
+      edge("payment-service", "ext:api.frankfurter.dev", 3, 1),
+    ],
+  };
+}
+
 /** A hub that only receives calls: three levels of callers, nothing outgoing. */
 export function hubOnlyIncoming(): Fixture {
   const nodes = [svc("ledger", 50000)];

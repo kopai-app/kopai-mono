@@ -146,8 +146,25 @@ export interface ServiceMapProps {
    * fills the rest of the window and the page never scrolls.
    */
   height?: number | string;
-  /** Called with the service name when a service node is clicked. */
+  /**
+   * Clicking a card opens its details beside the map. These four add the
+   * buttons that lead on from there; a button without its handler is not
+   * shown.
+   *
+   * Called with the service name when "Traces" is clicked.
+   */
   onServiceClick?: (service: string) => void;
+  /**
+   * Called when "Failing traces" is clicked (shown for a node with failed
+   * calls), with the service whose failed traces to show: the node's own
+   * service, or for a database, queue or external API the service that
+   * calls it most.
+   */
+  onServiceErrorsClick?: (service: string) => void;
+  /** Called with the service name when "Logs" is clicked. */
+  onServiceLogsClick?: (service: string) => void;
+  /** Called with the service name when "Metrics" is clicked. */
+  onServiceMetricsClick?: (service: string) => void;
   /** Shown while the map's code loads. */
   fallback?: ReactNode;
 }
@@ -194,6 +211,9 @@ export function ServiceMap({
   token,
   height,
   onServiceClick,
+  onServiceErrorsClick,
+  onServiceLogsClick,
+  onServiceMetricsClick,
   fallback = DEFAULT_FALLBACK,
 }: ServiceMapProps) {
   const contextClient = useOptionalKopaiSDK();
@@ -221,6 +241,9 @@ export function ServiceMap({
           {...source}
           height={height}
           onServiceClick={onServiceClick}
+          onServiceErrorsClick={onServiceErrorsClick}
+          onServiceLogsClick={onServiceLogsClick}
+          onServiceMetricsClick={onServiceMetricsClick}
         />
       </Suspense>
     </ServiceMapErrorBoundary>

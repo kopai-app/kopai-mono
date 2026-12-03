@@ -1187,6 +1187,7 @@ export class DbDatasource implements datasource.TelemetryDatasource {
       const hasSpanFilters =
         filter.serviceName ||
         filter.spanName ||
+        filter.statusCode ||
         filter.spanAttributes ||
         filter.resourceAttributes;
 
@@ -1202,6 +1203,10 @@ export class DbDatasource implements datasource.TelemetryDatasource {
         if (filter.spanName) {
           spanClauses.push("s.SpanName = ?");
           spanFilterParams.push(filter.spanName);
+        }
+        if (filter.statusCode) {
+          spanClauses.push("s.StatusCode = ?");
+          spanFilterParams.push(filter.statusCode);
         }
         if (filter.spanAttributes) {
           for (const [key, value] of Object.entries(filter.spanAttributes)) {

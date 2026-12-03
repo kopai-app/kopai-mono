@@ -37,4 +37,21 @@ describe("buildTraceSummariesQuery", () => {
     expect(query).toContain("{durMax:UInt64}");
     expect(params.durMax).toBe("5000000000");
   });
+
+  it("applies statusCode inside the span subquery", () => {
+    const { query, params } = buildTraceSummariesQuery({
+      serviceName: "a",
+      statusCode: "Error",
+    });
+    const sub = query.slice(query.indexOf("SELECT DISTINCT TraceId"));
+    expect(sub).toContain("ServiceName = {serviceName:String}");
+    expect(sub).toContain("StatusCode = {statusCode:String}");
+    expect(params.statusCode).toBe("Error");
+  });
+
+  it("omits statusCode condition when not set", () => {
+    const { query, params } = buildTraceSummariesQuery({});
+    expect(query).not.toContain("{statusCode:String}");
+    expect(params).not.toHaveProperty("statusCode");
+  });
 });

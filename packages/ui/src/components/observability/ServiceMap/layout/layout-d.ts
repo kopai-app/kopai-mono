@@ -15,6 +15,10 @@
  * by reported shifts. The canvas does not read it; it tweens any position
  * change it sees.
  *
+ * The tray sits just below the lowest row in use (`top = (maxRow + 1) * ROW +
+ * TRAY_GAP`) and only ever moves down, as a block, when a node takes a lower
+ * row. The move is reported as `LayoutResult.trayShift`.
+ *
  * Pure and deterministic: `prev` is never mutated, and every iteration order
  * is fixed (calls desc, then id).
  */
@@ -25,6 +29,7 @@ import {
   LANE,
   LANE_PENALTY,
   ROW,
+  TRAY_BAND_HEAD,
   TRAY_COL,
   TRAY_GAP,
   TRAY_MIN_PER_ROW,
@@ -64,7 +69,7 @@ export interface Slot {
 export interface TrayState {
   /** Left edge of slot 0, fixed on frame 1. */
   readonly left: number;
-  /** y of the first tray row, fixed on frame 1. */
+  /** y of the first tray row: just below the lowest row in use; only ever moves down. */
   readonly top: number;
   /** Slots per row, fixed on frame 1. */
   readonly perRow: number;
@@ -120,12 +125,11 @@ export interface LayoutResult {
   positions: ReadonlyMap<string, Point>;
   tray: TrayLayout;
   shifts: ShiftEvent[];
+  /** The dy applied to every tray node and the band this frame (0 when the tray did not move; 0 on frame 1). */
+  trayShift: number;
   /** Extent of every node centre and the tray band; null when nothing is shown. */
   bounds: Bounds | null;
 }
-
-/** Space above the first tray row for the band's label. */
-const TRAY_BAND_HEAD = 44;
 
 export function lanesK(n: number): number {
   return Math.max(K_MIN, Math.min(K_MAX, Math.ceil(Math.sqrt(n))));
@@ -280,6 +284,7 @@ function emptyResult(state: LayoutState | null): LayoutResult {
     positions: new Map(),
     tray: EMPTY_TRAY,
     shifts: [],
+    trayShift: 0,
     bounds: null,
   };
 }
@@ -456,6 +461,10 @@ export function updateLayout(
 
   // ---- tray ----------------------------------------------------------------
   let tray: TrayState;
+  let maxRow = 0;
+  for (const s of slots.values()) maxRow = Math.max(maxRow, s.r);
+  const wantTop = (maxRow + 1) * ROW + TRAY_GAP;
+  let trayShift = 0;
   const byBusiest = (a: string, b: string) =>
     (spans.get(b) as number) - (spans.get(a) as number) ||
     (a < b ? -1 : a > b ? 1 : 0);
@@ -468,7 +477,7 @@ export function updateLayout(
     const unplaced = [...ids].filter((id) => !slots.has(id)).sort(byBusiest);
     tray = {
       left: ext.left,
-      top: (hi + 1) * ROW + TRAY_GAP,
+      top: wantTop,
       perRow,
       slots: unplaced,
     };
@@ -482,9 +491,14 @@ export function updateLayout(
     const added = [...ids]
       .filter((id) => !slots.has(id) && !inSlots.has(id))
       .sort(byBusiest);
+    const top = Math.max(prev.tray.top, wantTop);
+    trayShift = top - prev.tray.top;
     const changed =
       added.length > 0 || next.some((id, i) => id !== prev.tray.slots[i]);
-    tray = changed ? { ...prev.tray, slots: [...next, ...added] } : prev.tray;
+    tray =
+      changed || trayShift !== 0
+        ? { ...prev.tray, top, slots: [...next, ...added] }
+        : prev.tray;
   }
 
   const trayIds: string[] = [];
@@ -541,6 +555,7 @@ export function updateLayout(
       band,
     },
     shifts,
+    trayShift,
     bounds,
   };
 }

@@ -1,7 +1,9 @@
 import { createBuckets, type Buckets } from "./buckets.js";
 import { EDGE_CAP, M_MS, NODE_CAP } from "./config.js";
+import { summarizeLatency, type LatencySeries } from "./latency.js";
 import type {
   NodeKind,
+  NodeLatency,
   Pair,
   ParsedSeed,
   SnapshotEdge,
@@ -87,6 +89,8 @@ export interface GraphState {
    * service with no traffic in the window stays dimmed.
    */
   addServices(ids: readonly string[]): void;
+  /** Stores the latest latency series per node id (replaced wholesale). */
+  applyLatency(series: ReadonlyMap<string, LatencySeries>, nowMs: number): void;
   /** Counts one span of a service read from a page. */
   observeSpan(svc: string, tsMs: number, err: boolean): void;
   /** Counts one real cross-service call. False when a cap refused it. */
@@ -131,6 +135,7 @@ export function createGraphState(opts: GraphStateOptions = {}): GraphState {
   let edgesDropped = 0;
   let hub: string | null = null;
   let hubChosen = false;
+  let latency: ReadonlyMap<string, LatencySeries> = new Map();
 
   function ensureNode(
     id: string,
@@ -237,6 +242,10 @@ export function createGraphState(opts: GraphStateOptions = {}): GraphState {
       }
     },
 
+    applyLatency(series) {
+      latency = new Map(series);
+    },
+
     observeSpan(svc, tsMs, err) {
       const n = ensureNode(svc, "service");
       buckets.addSpan(tsMs);
@@ -298,6 +307,7 @@ export function createGraphState(opts: GraphStateOptions = {}): GraphState {
             spans,
             errorRate: spans > 0 ? errors / spans : 0,
             active: n.lastSeenMs >= lo || n.seedSpans > 0,
+            latency: summarizeOrNull(latency.get(n.id)),
           };
         })
         .sort((a, b) => cmp(a.id, b.id));
@@ -327,6 +337,12 @@ export function createGraphState(opts: GraphStateOptions = {}): GraphState {
       };
     },
   };
+}
+
+function summarizeOrNull(
+  series: LatencySeries | undefined
+): NodeLatency | null {
+  return series ? summarizeLatency(series) : null;
 }
 
 export function edgeId(source: string, target: string): string {

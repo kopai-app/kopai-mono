@@ -68,6 +68,8 @@ interface URLState {
   service: string | null;
   operation: string | null;
   tags: string | null;
+  /** "error": only traces with a failed span (of the service, if one is set). */
+  status: string | null;
   lookback: string | null;
   tsMin: string | null;
   tsMax: string | null;
@@ -108,6 +110,7 @@ function readURLState(): URLState {
     service,
     operation: params.get("operation"),
     tags: params.get("tags"),
+    status: params.get("status") === "error" ? "error" : null,
     lookback: params.get("lookback"),
     tsMin: params.get("tsMin"),
     tsMax: params.get("tsMax"),
@@ -132,6 +135,7 @@ function pushURLState(
     service?: string | null;
     operation?: string | null;
     tags?: string | null;
+    status?: string | null;
     lookback?: string | null;
     tsMin?: string | null;
     tsMax?: string | null;
@@ -157,6 +161,7 @@ function pushURLState(
     if (state.service) params.set("service", state.service);
     if (state.operation) params.set("operation", state.operation);
     if (state.tags) params.set("tags", state.tags);
+    if (state.status) params.set("status", state.status);
     if (state.lookback) params.set("lookback", state.lookback);
     if (state.tsMin) params.set("tsMin", state.tsMin);
     if (state.tsMax) params.set("tsMax", state.tsMax);
@@ -201,6 +206,7 @@ let _cachedState: URLState = {
   service: null,
   operation: null,
   tags: null,
+  status: null,
   lookback: null,
   tsMin: null,
   tsMax: null,
@@ -548,6 +554,9 @@ function TraceSearchView({
       const tagMap = parseLogfmt(urlState.tags);
       if (Object.keys(tagMap).length > 0) params.spanAttributes = tagMap;
     }
+    // Errors only: a span-level filter, so with a service it means "a span
+    // of that service failed", not "some span of the trace failed".
+    if (urlState.status === "error") params.statusCode = "Error";
     return {
       method: "searchTraceSummariesPage",
       params,
@@ -562,6 +571,7 @@ function TraceSearchView({
     urlState.maxDuration,
     urlState.limit,
     urlState.tags,
+    urlState.status,
   ]);
 
   const handleSearch = useCallback((filters: TraceSearchFilters) => {
@@ -573,6 +583,7 @@ function TraceSearchView({
       service: filters.service ?? null,
       operation: filters.operation ?? null,
       tags: filters.tags ?? null,
+      status: filters.errorsOnly ? "error" : null,
       lookback: filters.lookback ?? null,
       minDuration: filters.minDuration ?? null,
       maxDuration: filters.maxDuration ?? null,
@@ -604,6 +615,7 @@ function TraceSearchView({
       service: urlState.service ?? "",
       operation: urlState.operation ?? "",
       tags: urlState.tags ?? "",
+      errorsOnly: urlState.status === "error",
       lookback: urlState.lookback ?? "",
       minDuration: urlState.minDuration ?? "",
       maxDuration: urlState.maxDuration ?? "",
@@ -613,6 +625,7 @@ function TraceSearchView({
       urlState.service,
       urlState.operation,
       urlState.tags,
+      urlState.status,
       urlState.lookback,
       urlState.minDuration,
       urlState.maxDuration,
@@ -1000,6 +1013,37 @@ function openServiceTraces(service: string) {
 }
 
 /**
+ * A card's error bar clicked on the map: the service's traces with a failed
+ * span, over the map's window, as `?service=<name>&status=error&lookback=1h`.
+ */
+function openServiceErrorTraces(service: string) {
+  pushURLState({
+    tab: "services",
+    service,
+    status: "error",
+    lookback: "1h",
+  });
+}
+
+/**
+ * "Logs" clicked in a service's details on the map: the Logs tab filtered to
+ * that service, as `?tab=logs&services=<name>`.
+ */
+function openServiceLogs(service: string) {
+  const params = new URLSearchParams({ tab: "logs", services: service });
+  history.pushState(null, "", `${window.location.pathname}?${params}`);
+  dispatchEvent(new PopStateEvent("popstate"));
+}
+
+/**
+ * "Metrics" clicked in a service's details on the map: the Metrics tab (it
+ * has no per-service filter).
+ */
+function openMetrics() {
+  pushURLState({ tab: "metrics" });
+}
+
+/**
  * Where every Service Map on the page reads from: the tab and the dashboard
  * tiles share it, so they share one session (and the worker).
  *
@@ -1032,7 +1076,14 @@ function ServiceMapTab({ source }: { source: ServiceMapSource }) {
   // The source is always explicit, so the page's KopaiSDKProvider client
   // (the map's default inside a provider) is never used here.
   return (
-    <ServiceMap {...source} height="fill" onServiceClick={openServiceTraces} />
+    <ServiceMap
+      {...source}
+      height="fill"
+      onServiceClick={openServiceTraces}
+      onServiceErrorsClick={openServiceErrorTraces}
+      onServiceLogsClick={openServiceLogs}
+      onServiceMetricsClick={openMetrics}
+    />
   );
 }
 

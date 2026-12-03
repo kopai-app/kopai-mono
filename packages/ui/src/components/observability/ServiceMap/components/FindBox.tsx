@@ -2,10 +2,20 @@
  * Find (R2-9): a combobox over every node on the canvas, tray included.
  * Exact matches come first, then prefix matches, then substring matches
  * (label or id, case-insensitive). Choosing a result calls `onFind` with the
- * node and its position; the canvas centres on it and highlights it.
+ * node and its position; the canvas centres on it and selects it. ⌘K (Ctrl+K
+ * elsewhere) moves the focus into the box from anywhere on the page.
  */
-import { useId, useMemo, useState, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import type { NodeKind } from "../engine/types.js";
+import { COLOR } from "./edge-style.js";
+import { SearchIcon } from "./icons.js";
 
 export interface FindItem {
   id: string;
@@ -22,8 +32,17 @@ export interface FindBoxProps {
   /** Called when the query is cleared. */
   onClear?(): void;
   maxResults?: number;
-  /** Width in px (default 256). */
+  /** Width in px (default 224). */
   width?: number;
+}
+
+/** The shortcut as shown in the box: "⌘K" on Apple devices, else "Ctrl K". */
+export function findShortcutText(): string {
+  const platform =
+    typeof navigator === "undefined"
+      ? ""
+      : (navigator.platform ?? navigator.userAgent ?? "");
+  return /Mac|iPhone|iPad/i.test(platform) ? "⌘K" : "Ctrl K";
 }
 
 const KIND_LABEL: Record<NodeKind, string> = {
@@ -69,6 +88,7 @@ export function FindBox({
   width,
 }: FindBoxProps) {
   const listId = useId();
+  const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -78,6 +98,19 @@ export function FindBox({
   );
   const expanded = open && query.trim().length > 0;
   const current = Math.max(0, Math.min(active, matches.length - 1));
+
+  // ⌘K / Ctrl+K from anywhere on the page.
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key.toLowerCase() !== "k" || !(e.metaKey || e.ctrlKey)) return;
+      if (e.altKey || e.shiftKey) return;
+      e.preventDefault();
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
 
   const choose = (item: FindItem) => {
     setQuery(item.label);
@@ -106,48 +139,72 @@ export function FindBox({
 
   return (
     <div
-      className={
-        width === undefined
-          ? "sm-find relative w-64 max-w-full"
-          : "sm-find relative max-w-full"
-      }
-      style={width === undefined ? undefined : { width }}
+      className="sm-find relative max-w-full shrink"
+      style={{ width: width ?? 224 }}
     >
-      <input
-        type="search"
-        name="service-map-find"
-        role="combobox"
-        aria-label="Find a service"
-        aria-expanded={expanded}
-        aria-controls={listId}
-        aria-autocomplete="list"
-        aria-activedescendant={
-          expanded && matches[current] ? `${listId}-${current}` : undefined
-        }
-        placeholder={`Find a service (${items.length.toLocaleString("en-US")})`}
-        autoComplete="off"
-        spellCheck={false}
-        value={query}
-        onChange={(e) => {
-          setQuery(e.target.value);
-          setActive(0);
-          setOpen(true);
-          if (!e.target.value.trim()) onClear?.();
+      <label
+        className="flex h-[30px] w-full cursor-text items-center gap-2 rounded-md px-2.5 focus-within:ring-1 focus-within:ring-sky-400"
+        style={{
+          background: COLOR.surface,
+          boxShadow: `inset 0 0 0 1px ${COLOR.border}`,
         }}
-        onFocus={() => setOpen(true)}
-        onBlur={() => setOpen(false)}
-        onKeyDown={onKeyDown}
-        className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
-      />
+      >
+        <SearchIcon size={14} color={COLOR.dim} />
+        <input
+          ref={inputRef}
+          type="search"
+          name="service-map-find"
+          role="combobox"
+          aria-label="Find a service"
+          aria-expanded={expanded}
+          aria-controls={listId}
+          aria-autocomplete="list"
+          aria-activedescendant={
+            expanded && matches[current] ? `${listId}-${current}` : undefined
+          }
+          aria-keyshortcuts="Meta+K Control+K"
+          placeholder="Find a service"
+          autoComplete="off"
+          spellCheck={false}
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setActive(0);
+            setOpen(true);
+            if (!e.target.value.trim()) onClear?.();
+          }}
+          onFocus={() => setOpen(true)}
+          onBlur={() => setOpen(false)}
+          onKeyDown={onKeyDown}
+          className="sm-find-input min-w-0 flex-1 appearance-none bg-transparent text-[12.5px] leading-[15px] outline-none placeholder:text-[color:var(--sm-dim,#75747C)] [&::-webkit-search-cancel-button]:hidden"
+          style={{ color: COLOR.text }}
+        />
+        {!query && (
+          <kbd
+            className="shrink-0 font-sans text-[11px] leading-[13px]"
+            style={{ color: COLOR.dim }}
+            aria-hidden="true"
+          >
+            {findShortcutText()}
+          </kbd>
+        )}
+      </label>
       {expanded && (
         <ul
           id={listId}
           role="listbox"
           aria-label="Matching services"
-          className="absolute left-0 right-0 top-full z-20 mt-1 max-h-72 overflow-auto rounded-md border border-border bg-popover py-1 text-sm shadow-lg"
+          className="absolute top-full left-0 z-20 mt-1 max-h-72 w-full min-w-56 overflow-auto rounded-md py-1 text-[12.5px] shadow-lg"
+          style={{
+            background: COLOR.surface,
+            boxShadow: `0 0 0 1px ${COLOR.border}, 0 12px 32px rgb(0 0 0 / 0.4)`,
+            color: COLOR.text,
+          }}
         >
           {matches.length === 0 ? (
-            <li className="px-2.5 py-1 text-muted-foreground">No match</li>
+            <li className="px-2.5 py-1" style={{ color: COLOR.dim }}>
+              No match
+            </li>
           ) : (
             matches.map((m, i) => (
               <li
@@ -161,14 +218,14 @@ export function FindBox({
                   choose(m);
                 }}
                 onMouseEnter={() => setActive(i)}
-                className={`flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1 ${
-                  i === current ? "bg-muted text-foreground" : "text-foreground"
-                }`}
+                className="flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5"
+                style={i === current ? { background: COLOR.border } : undefined}
               >
-                <span className="min-w-0 truncate font-mono text-xs">
-                  {m.label}
-                </span>
-                <span className="shrink-0 text-[10px] text-muted-foreground">
+                <span className="min-w-0 truncate">{m.label}</span>
+                <span
+                  className="shrink-0 text-[11px]"
+                  style={{ color: COLOR.dim }}
+                >
                   {KIND_LABEL[m.kind]}
                   {m.inTray ? " · not connected" : ""}
                 </span>

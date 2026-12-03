@@ -19,6 +19,7 @@ import {
   screen,
   waitFor,
   fireEvent,
+  within,
 } from "@testing-library/react";
 import ObservabilityPage from "./observability.js";
 import { queryClient } from "@kopai/ui-core";
@@ -479,6 +480,56 @@ describe("trace search tags filter", () => {
       expect(filter).not.toHaveProperty("tags");
     });
   });
+
+  it("status=error asks for traces with a failed span, and the form shows it", async () => {
+    setURL("?tab=services&service=cart&status=error");
+
+    render(
+      createElement(ObservabilityPage, {
+        client: mockClient as unknown as KopaiClient,
+      })
+    );
+
+    await waitFor(() => {
+      const filter = mockClient.searchTraceSummariesPage.mock.calls.at(-1)?.[0];
+      expect(filter).toMatchObject({
+        serviceName: "cart",
+        statusCode: "Error",
+      });
+    });
+    const box = screen.getByRole<HTMLInputElement>("checkbox", {
+      name: /had an error|with an error/,
+    });
+    expect(box.checked).toBe(true);
+
+    // Unticking it and searching again drops the filter from URL and request.
+    fireEvent.click(box);
+    fireEvent.click(await screen.findByRole("button", { name: "Find Traces" }));
+    await waitFor(() => {
+      expect(window.location.search).not.toContain("status=");
+      const filter = mockClient.searchTraceSummariesPage.mock.calls.at(-1)?.[0];
+      expect(filter).not.toHaveProperty("statusCode");
+    });
+  });
+
+  it("without status the request has no status filter and the box is clear", async () => {
+    setURL("?tab=services&service=cart");
+
+    render(
+      createElement(ObservabilityPage, {
+        client: mockClient as unknown as KopaiClient,
+      })
+    );
+
+    await waitFor(() => {
+      const filter = mockClient.searchTraceSummariesPage.mock.calls.at(-1)?.[0];
+      expect(filter).toMatchObject({ serviceName: "cart" });
+      expect(filter).not.toHaveProperty("statusCode");
+    });
+    expect(
+      screen.getByRole<HTMLInputElement>("checkbox", { name: /error/ }).checked
+    ).toBe(false);
+  });
 });
 
 describe("service map tab", () => {
@@ -515,20 +566,36 @@ describe("service map tab", () => {
 
   const map = () => screen.getByRole("region", { name: "Service map" });
 
-  it("clicking a service opens its traces (?service=<name>)", async () => {
-    scriptMapData(mockClient);
+  /** Select a card; the details panel opens. */
+  async function selectCard(service: string, timeout = 4000) {
+    fireEvent.click(
+      await screen.findByTestId(`sm-node-${service}`, {}, { timeout })
+    );
+    return within(await screen.findByTestId("sm-details-panel"));
+  }
+
+  function renderMapTab() {
     setURL("?tab=service-map");
     render(
       createElement(ObservabilityPage, {
         client: mockClient as unknown as KopaiClient,
       })
     );
-    const cart = await screen.findByTestId(
-      "sm-node-cart",
-      {},
-      { timeout: 4000 }
-    );
-    fireEvent.click(cart);
+  }
+
+  it("clicking a card only selects it: the panel opens and the URL stays on the map", async () => {
+    scriptMapData(mockClient);
+    renderMapTab();
+    const panel = await selectCard("cart");
+    expect(panel.getByRole("button", { name: "Traces" })).toBeTruthy();
+    expect(window.location.search).toBe("?tab=service-map");
+  });
+
+  it("the panel's Traces button opens the service's traces (?service=<name>)", async () => {
+    scriptMapData(mockClient);
+    renderMapTab();
+    const panel = await selectCard("cart");
+    fireEvent.click(panel.getByRole("button", { name: "Traces" }));
     expect(window.location.search).toBe("?service=cart");
     await waitFor(() =>
       expect(
@@ -538,6 +605,93 @@ describe("service map tab", () => {
       ).toBe("true")
     );
   });
+
+  it("the panel's Logs button opens the logs tab filtered to the service (?tab=logs&services=<name>)", async () => {
+    scriptMapData(mockClient);
+    renderMapTab();
+    const panel = await selectCard("cart");
+    fireEvent.click(panel.getByRole("button", { name: "Logs" }));
+    expect(window.location.search).toBe("?tab=logs&services=cart");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("tab", { name: "Logs" }).getAttribute("aria-selected")
+      ).toBe("true")
+    );
+    expect(screen.queryByRole("region", { name: "Service map" })).toBeNull();
+  });
+
+  it("the panel's Metrics button opens the metrics tab", async () => {
+    scriptMapData(mockClient);
+    renderMapTab();
+    const panel = await selectCard("cart");
+    fireEvent.click(panel.getByRole("button", { name: "Metrics" }));
+    expect(window.location.search).toBe("?tab=metrics");
+    await waitFor(() =>
+      expect(
+        screen
+          .getByRole("tab", { name: "Metrics" })
+          .getAttribute("aria-selected")
+      ).toBe("true")
+    );
+    expect(screen.queryByRole("region", { name: "Service map" })).toBeNull();
+  });
+
+  it("a failing service's panel offers Failing traces, which opens its error traces (?service=<name>&status=error)", async () => {
+    scriptMapData(mockClient);
+    const now = Date.now();
+    mockClient.queryTracesAggregate.mockImplementation(
+      async (q: { output?: { type?: string }; dimensions?: unknown[] }) => {
+        if (q.output?.type !== "timeSeries") {
+          return q.dimensions?.includes("SpanKind") && q.dimensions.length === 2
+            ? {
+                data: seedNodeRows({
+                  "web-frontend": 50,
+                  cart: 30,
+                  "report-cron": 2,
+                }),
+              }
+            : { data: [] };
+        }
+        return q.dimensions?.length === 2
+          ? {
+              data: [
+                {
+                  "service.name": "cart",
+                  SpanKind: "Server",
+                  calls: 10,
+                  avgNs: 5_000_000,
+                  errRate: 0.5,
+                  bucket_start: new Date(now).toISOString(),
+                },
+              ],
+            }
+          : { data: [] };
+      }
+    );
+    renderMapTab();
+    // Wait until the live aggregate marks cart failing: the panel then
+    // offers "Failing traces" in place of "Traces".
+    fireEvent.click(
+      await screen.findByTestId("sm-node-cart", {}, { timeout: 4000 })
+    );
+    const failing = await screen.findByRole(
+      "button",
+      { name: "Failing traces" },
+      { timeout: 8000 }
+    );
+    expect(screen.getByTestId("sm-details-panel").textContent).toContain("50%");
+    fireEvent.click(failing);
+    expect(window.location.search).toBe(
+      "?service=cart&status=error&lookback=1h"
+    );
+    await waitFor(() =>
+      expect(
+        screen
+          .getByRole("tab", { name: "Traces" })
+          .getAttribute("aria-selected")
+      ).toBe("true")
+    );
+  }, 15_000);
 
   it("going to another tab and back keeps the map: no new seed, nodes shown at once", async () => {
     scriptMapData(mockClient);

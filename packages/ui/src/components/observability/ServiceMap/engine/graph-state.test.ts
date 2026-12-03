@@ -361,3 +361,59 @@ describe("long run: caps independent of session length (Q2)", () => {
     }
   );
 });
+
+describe("applyLatency", () => {
+  const slot = (calls: number, avg: number) => ({
+    calls,
+    durMs: calls * avg,
+    errors: 0,
+  });
+
+  it("buildSnapshot sets latency per node; nodes without a series get null", () => {
+    const g = createGraphState();
+    g.applySeed(
+      seed({
+        nodes: [
+          { id: "a", spans: 1, errors: 0, errorRate: 0 },
+          { id: "b", spans: 1, errors: 0, errorRate: 0 },
+        ],
+      })
+    );
+    expect(g.buildSnapshot(NOW).nodes.every((n) => n.latency === null)).toBe(
+      true
+    );
+    g.applyLatency(
+      new Map([
+        [
+          "a",
+          [slot(1, 10), slot(1, 10), slot(1, 10), slot(1, 10), slot(2, 40)],
+        ],
+        ["ghost", [slot(1, 1)]],
+      ]),
+      NOW
+    );
+    const snap = g.buildSnapshot(NOW);
+    const a = snap.nodes.find((n) => n.id === "a")!;
+    expect(a.latency?.currentMs).toBeCloseTo(30); // (10 + 2×40) / 3
+    expect(a.latency?.points).toHaveLength(5);
+    expect(snap.nodes.find((n) => n.id === "b")?.latency).toBeNull();
+    // latency rows never create nodes
+    expect(snap.nodes.map((n) => n.id)).toEqual(["a", "b"]);
+  });
+
+  it("replaces the previous series wholesale", () => {
+    const g = createGraphState();
+    g.addServices(["a", "b"]);
+    g.applyLatency(
+      new Map([
+        ["a", [slot(1, 10)]],
+        ["b", [slot(1, 10)]],
+      ]),
+      NOW
+    );
+    g.applyLatency(new Map([["a", [slot(1, 20)]]]), NOW);
+    const nodes = g.buildSnapshot(NOW).nodes;
+    expect(nodes.find((n) => n.id === "a")?.latency?.points).toEqual([20]);
+    expect(nodes.find((n) => n.id === "b")?.latency).toBeNull();
+  });
+});

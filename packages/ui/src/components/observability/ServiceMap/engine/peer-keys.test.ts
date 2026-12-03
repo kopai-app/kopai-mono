@@ -2,8 +2,10 @@ import { describe, it, expect } from "vitest";
 import {
   classifyPeer,
   isIpLiteral,
+  isLocalHost,
   KnownServices,
   normaliseHost,
+  portOf,
   virtualTarget,
 } from "./peer-keys.js";
 
@@ -152,6 +154,54 @@ describe("virtualTarget priority list (R1-D3/D4/D6)", () => {
     expect(virtualTarget({ serverAddress: "10.0.0.5" }, numeric)?.id).toBe(
       "ext:10.0.0.5"
     );
+  });
+
+  it("a local host keeps its port, so two local programs stay two nodes", () => {
+    expect(virtualTarget({ serverAddress: "localhost:8081" }, known)).toEqual({
+      id: "ext:localhost:8081",
+      label: "localhost:8081",
+      kind: "external",
+      direction: "out",
+    });
+    // The port may come from `server.port` instead of the address.
+    expect(
+      virtualTarget({ serverAddress: "localhost", serverPort: "8082" }, known)
+        ?.id
+    ).toBe("ext:localhost:8082");
+    expect(
+      virtualTarget({ serverAddress: "127.0.0.1", serverPort: "5000" }, known)
+        ?.id
+    ).toBe("ext:127.0.0.1:5000");
+    expect(virtualTarget({ serverAddress: "[::1]:9000" }, known)?.label).toBe(
+      "[::1]:9000"
+    );
+    // No port known: the bare host, as before.
+    expect(virtualTarget({ serverAddress: "localhost" }, known)?.id).toBe(
+      "ext:localhost"
+    );
+    // A remote host never keeps its port, whatever `server.port` says.
+    expect(
+      virtualTarget(
+        { serverAddress: "api.stripe.com", serverPort: "443" },
+        known
+      )?.id
+    ).toBe("ext:api.stripe.com");
+  });
+
+  it("recognises local hosts and reads ports", () => {
+    for (const h of ["localhost", "app.localhost", "127.0.0.1", "127.1.2.3"]) {
+      expect(isLocalHost(h)).toBe(true);
+    }
+    for (const h of ["::1", "0.0.0.0", "host.docker.internal"]) {
+      expect(isLocalHost(h)).toBe(true);
+    }
+    for (const h of ["10.0.0.5", "api.stripe.com", "localhost.example.com"]) {
+      expect(isLocalHost(h)).toBe(false);
+    }
+    expect(portOf("localhost:8081")).toBe("8081");
+    expect(portOf("[::1]:9000")).toBe("9000");
+    expect(portOf("localhost")).toBe("");
+    expect(portOf("::1")).toBe("");
   });
 
   it("no peer attributes → no-peer (counted as clientNoPeer)", () => {

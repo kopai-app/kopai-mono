@@ -64,11 +64,7 @@ export interface LogEntry {
 // ── Metric types ──
 
 export type MetricType =
-  | "Gauge"
-  | "Sum"
-  | "Histogram"
-  | "ExponentialHistogram"
-  | "Summary";
+  "Gauge" | "Sum" | "Histogram" | "ExponentialHistogram" | "Summary";
 
 export interface MetricSeries {
   key: string;

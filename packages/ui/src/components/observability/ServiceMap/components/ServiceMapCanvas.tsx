@@ -7,21 +7,36 @@
  *   hub when the fit would be < 0.4) is applied once, when the map first has
  *   something to show. After that only the Fit button and Find move the view
  *   (PR P16), so the map never jumps under the user. One exception: when the
- *   canvas changes size (window resize) and the user has not panned or zoomed
- *   since the initial view or the last Fit, that view is applied again for
- *   the new size, so a map opened in a small window grows with it.
- * - The Find box narrows on a narrow canvas so it never covers the buttons.
+ *   canvas changes size (window resize, the details panel opening) and the
+ *   user has not panned or zoomed since the initial view or the last Fit,
+ *   that view is applied again for the new size.
+ * - A toolbar lies over the top of the canvas: Find (⌘K), the filters with
+ *   their counts, and the zoom control (−, the zoom level, +, Fit). On a
+ *   narrow canvas the filters are left out and Find narrows.
  * - A Q19 block shift moves already-placed nodes; that change is tweened over
  *   300 ms with requestAnimationFrame, and applied at once under
  *   `prefers-reduced-motion`.
+ * - Every node is a card of one fixed size (`CARD_WIDTH` × `CARD_HEIGHT`).
+ *   Clicking a card selects it (click it again, or the empty canvas, to
+ *   deselect): everything not connected to it is dimmed. A filter dims
+ *   everything that does not match it the same way.
+ * - Edges are solid (real) or dashed (inferred), end in an arrowhead at the
+ *   callee, and take the colour of their state: red when their calls fail or
+ *   their target is failing, amber for a few failures.
+ * - An edge carries no numbers: on a busy map they would cover it. The
+ *   calls, response time and failed share of each connection are in the
+ *   details panel of the node at either end.
+ * - An edge between two tray cards goes around the cards between them
+ *   (`TrayEdge`), so it never reads as a chain through them.
  * - Service nodes carry their size and handles, so React Flow never has to
  *   measure them again when the node objects are rebuilt (every snapshot and
  *   tween frame): they stay visible and their edges stay drawn.
- * - The Find box and the zoom buttons come before the nodes in tab order.
- *   Nodes take focus only when clickable (Enter or Space opens their traces).
+ * - The toolbar comes before the nodes in tab order. Every node is a button
+ *   (Enter or Space selects it).
  */
 import {
   memo,
+  type CSSProperties,
   useCallback,
   useEffect,
   useId,
@@ -33,33 +48,56 @@ import {
 import {
   Background,
   BackgroundVariant,
-  MarkerType,
   Position,
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
+  useStore,
   type Edge,
+  type EdgeTypes,
   type NodeTypes,
+  type ReactFlowState,
 } from "@xyflow/react";
-import type { ServiceMapSnapshot } from "../engine/types.js";
-import { FIT_PAD_X, FIT_PAD_Y, MIN_ZOOM_FLOOR } from "../layout/constants.js";
+import type {
+  NodeKind,
+  ServiceMapSnapshot,
+  SnapshotNode,
+} from "../engine/types.js";
+import {
+  FIT_PAD_X,
+  FIT_PAD_Y,
+  MIN_ZOOM_FLOOR,
+  TRAY_COL,
+} from "../layout/constants.js";
 import type { Bounds, LayoutResult, Point } from "../layout/layout-d.js";
 import { initialViewport, type Size } from "../layout/viewport.js";
+import { cardStatus } from "./card-text.js";
 import {
-  EDGE_COLOR,
-  EDGE_COLOR_HIGHLIGHT,
+  CARD_HEIGHT,
+  CARD_WIDTH,
+  COLOR,
+  EDGE_TONE_COLOR,
+  edgeLabel,
+  edgeTone,
   edgeVisual,
-  nodeSize,
+  MAP_THEME,
+  type CardStatus,
+  type EdgeTone,
+  type MapColorMode,
 } from "./edge-style.js";
 import { FindBox, type FindItem } from "./FindBox.js";
+import { MinusIcon, PlusIcon } from "./icons.js";
 import {
-  ServiceClickContext,
+  NodeSelectContext,
   ServiceNode,
   type ServiceFlowNode,
   type ServiceNodeData,
 } from "./ServiceNode.js";
 import { TrayBandNode, type TrayBandFlowNode } from "./TrayBandNode.js";
+import { TrayEdge } from "./TrayEdge.js";
 
+/** Arrowhead size (px at zoom 1; it scales with the zoom, not the line width). */
+export const ARROW_SIZE = 8;
 export const TRAY_BAND_ID = "__service-map-tray-band__";
 export const MAX_ZOOM = 2;
 /** Duration of the Q19 block-shift tween and of Fit/Find view moves. */
@@ -70,15 +108,100 @@ const nodeTypes: NodeTypes = {
   trayBand: TrayBandNode,
 };
 
+const edgeTypes: EdgeTypes = { tray: TrayEdge };
+
+const selectZoomPercent = (s: ReactFlowState) =>
+  Math.round(s.transform[2] * 100);
+
 type FlowNode = ServiceFlowNode | TrayBandFlowNode;
+
+/** What the toolbar's filter keeps in focus. */
+export type MapFilter = "all" | "failing" | NodeKind;
+
+export const FILTER_LABEL: Record<MapFilter, string> = {
+  all: "All",
+  failing: "Failing",
+  service: "Services",
+  database: "Databases",
+  messaging: "Queues",
+  external: "External",
+};
+
+/** The filters in toolbar order. Databases are listed only when there are some. */
+const FILTER_ORDER: readonly MapFilter[] = [
+  "all",
+  "failing",
+  "service",
+  "database",
+  "messaging",
+  "external",
+];
+
+export function matchesFilter(n: SnapshotNode, filter: MapFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "failing") return cardStatus(n.latency) === "failing";
+  return n.kind === filter;
+}
+
+/** How many nodes each filter keeps. */
+export function filterCounts(
+  snapshot: ServiceMapSnapshot
+): Record<MapFilter, number> {
+  const out: Record<MapFilter, number> = {
+    all: snapshot.nodes.length,
+    failing: 0,
+    service: 0,
+    database: 0,
+    messaging: 0,
+    external: 0,
+  };
+  for (const n of snapshot.nodes) {
+    out[n.kind]++;
+    if (cardStatus(n.latency) === "failing") out.failing++;
+  }
+  return out;
+}
+
+/** The filters the toolbar shows for these counts. */
+export function visibleFilters(counts: Record<MapFilter, number>): MapFilter[] {
+  return FILTER_ORDER.filter((f) => f !== "database" || counts.database > 0);
+}
+
+/**
+ * The nodes that stay bright, or null when all do: the selected node and
+ * everything it calls or is called by; else, under a filter, the nodes that
+ * match it.
+ */
+export function focusSet(
+  snapshot: ServiceMapSnapshot,
+  selectedId: string | null,
+  filter: MapFilter
+): Set<string> | null {
+  if (selectedId !== null && snapshot.nodes.some((n) => n.id === selectedId)) {
+    const out = new Set<string>([selectedId]);
+    for (const e of snapshot.edges) {
+      if (e.source === selectedId) out.add(e.target);
+      if (e.target === selectedId) out.add(e.source);
+    }
+    return out;
+  }
+  if (filter === "all") return null;
+  const out = new Set<string>();
+  for (const n of snapshot.nodes) if (matchesFilter(n, filter)) out.add(n.id);
+  return out;
+}
 
 export interface ServiceMapCanvasProps {
   snapshot: ServiceMapSnapshot;
   layout: LayoutResult;
   /** CSS height of the canvas (default 640 px). */
   height?: number | string;
-  /** Called with the service name when a service node is clicked. */
-  onServiceClick?: (service: string) => void;
+  /** The selected node, or null. */
+  selectedId?: string | null;
+  /** Called with a node's id when it is selected, null when deselected. */
+  onSelect?: (id: string | null) => void;
+  /** The theme the map sits in (default dark). */
+  colorMode?: MapColorMode;
 }
 
 /** True when the user asked the OS for reduced motion. */
@@ -94,17 +217,25 @@ export function prefersReducedMotion(): boolean {
   }
 }
 
-/** Room kept beside the Find box for the zoom/Fit buttons and panel margins. */
-const FIND_RESERVE = 150;
-const FIND_MAX_WIDTH = 256;
+/** Find box width on a canvas wide enough for the whole toolbar. */
+const FIND_MAX_WIDTH = 224;
 const FIND_MIN_WIDTH = 120;
+/** The toolbar's side padding (2 × 24), its gaps and the zoom control. */
+const FIND_RESERVE = 200;
+/** Narrowest canvas on which the filters are shown beside Find and zoom. */
+const FILTERS_MIN_CANVAS = 820;
 
-/** Find box width for a canvas this wide: 256 px, less on a narrow canvas. */
+/** Find box width for a canvas this wide: 224 px, less on a narrow canvas. */
 export function findBoxWidth(canvasWidth: number): number {
   return Math.max(
     FIND_MIN_WIDTH,
     Math.min(FIND_MAX_WIDTH, Math.floor(canvasWidth - FIND_RESERVE))
   );
+}
+
+/** True when the canvas is wide enough for the filters. */
+export function filtersFit(canvasWidth: number): boolean {
+  return canvasWidth >= FILTERS_MIN_CANVAS;
 }
 
 /** Every rendered node position: map nodes and tray nodes. */
@@ -144,6 +275,52 @@ export function renderableEdges(
       positions.has(e.source) &&
       positions.has(e.target)
   );
+}
+
+/**
+ * True when an edge between two tray cards must go around the cards (the
+ * `tray` edge type): every pair except a caller with its callee in the next
+ * slot to the right, where the normal straight edge crosses nothing.
+ */
+export function needsTrayRoute(source: Point, target: Point): boolean {
+  const sameRow = Math.abs(source.y - target.y) < 1;
+  const nextSlot = Math.abs(target.x - source.x - TRAY_COL) < 1;
+  return !(sameRow && nextSlot);
+}
+
+/**
+ * For every node, the service whose failed traces its error bar opens: the
+ * node itself for a service; for a database, queue or external API the
+ * service connected to it with the most calls (ties by name), because the
+ * failed calls are that service's spans.
+ */
+export function errorsServices(
+  snapshot: ServiceMapSnapshot
+): Map<string, string> {
+  const kind = new Map(snapshot.nodes.map((n) => [n.id, n.kind]));
+  const out = new Map<string, string>();
+  const best = new Map<string, { service: string; calls: number }>();
+  for (const n of snapshot.nodes) if (n.kind === "service") out.set(n.id, n.id);
+  for (const e of snapshot.edges) {
+    for (const [node, other] of [
+      [e.target, e.source],
+      [e.source, e.target],
+    ] as const) {
+      if (kind.get(node) === "service" || kind.get(other) !== "service") {
+        continue;
+      }
+      const b = best.get(node);
+      if (
+        !b ||
+        e.calls > b.calls ||
+        (e.calls === b.calls && other < b.service)
+      ) {
+        best.set(node, { service: other, calls: e.calls });
+      }
+    }
+  }
+  for (const [node, b] of best) out.set(node, b.service);
+  return out;
 }
 
 const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
@@ -202,25 +379,6 @@ export function useTweenedPositions(
   return shown;
 }
 
-export type MapColorMode = "dark" | "light";
-
-/**
- * The theme the map sits in: a `.dark` / `.light` class on an ancestor (the
- * shadcn convention the Kopai app uses), else dark, to match the package's
- * dark-only default tokens (`bg-background` is near-black without a theme).
- */
-export function detectColorMode(el: Element | null): MapColorMode {
-  const themed = el?.closest(".dark, .light");
-  if (themed) return themed.classList.contains("dark") ? "dark" : "light";
-  return "dark";
-}
-
-/** Background dot colour per theme (a faint grid on the canvas). */
-export const DOT_COLOR: Record<MapColorMode, string> = {
-  dark: "hsl(0 0% 18%)",
-  light: "hsl(0 0% 82%)",
-};
-
 function measure(el: HTMLElement | null): Size {
   return {
     width: el?.offsetWidth || el?.clientWidth || 800,
@@ -228,40 +386,74 @@ function measure(el: HTMLElement | null): Size {
   };
 }
 
+/** A control of the toolbar: the design's 30 px high bordered surface. */
+const CONTROL_STYLE: CSSProperties = {
+  background: COLOR.surface,
+  boxShadow: `inset 0 0 0 1px ${COLOR.border}`,
+};
+
+function Filters({
+  counts,
+  value,
+  onChange,
+}: {
+  counts: Record<MapFilter, number>;
+  value: MapFilter;
+  onChange(f: MapFilter): void;
+}) {
+  return (
+    <div
+      className="sm-filters flex shrink-0 gap-0.5 rounded-md p-0.5"
+      style={CONTROL_STYLE}
+      role="group"
+      aria-label="Filter the map"
+    >
+      {visibleFilters(counts).map((f) => {
+        const on = f === value;
+        return (
+          <button
+            key={f}
+            type="button"
+            data-filter={f}
+            aria-pressed={on}
+            onClick={() => onChange(f)}
+            className="flex items-center gap-[5px] rounded px-2.5 py-[5px] text-[12px] leading-[15px] font-medium hover:brightness-125 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400"
+            style={{
+              background: on ? COLOR.border : "transparent",
+              color: on ? COLOR.text : COLOR.muted,
+            }}
+          >
+            {FILTER_LABEL[f]}
+            <span
+              className="text-[11px] font-normal tabular-nums"
+              style={{ color: COLOR.dim }}
+            >
+              {counts[f].toLocaleString("en-US")}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 function CanvasInner({
   snapshot,
   layout,
   height = 640,
-  onServiceClick,
+  selectedId = null,
+  onSelect,
+  colorMode = "dark",
 }: ServiceMapCanvasProps) {
   const rf = useReactFlow<FlowNode, Edge>();
-  // React Flow builds its marker, pattern and aria ids from the flow id
-  // (default "1"); a unique one keeps several maps on a page apart.
+  // React Flow builds its pattern and aria ids from the flow id (default
+  // "1"); a unique one keeps several maps on a page apart. The arrowheads
+  // use it too.
   const flowId = `sm-${useId().replace(/[^\w-]/g, "")}`;
   const boxRef = useRef<HTMLDivElement>(null);
-  // Dark until measured (the Kopai app is dark), then the host's theme,
-  // followed when the themed ancestor's (or the root's) class changes.
-  const [colorMode, setColorMode] = useState<MapColorMode>("dark");
-  useLayoutEffect(() => {
-    const el = boxRef.current;
-    const update = () => setColorMode(detectColorMode(el));
-    update();
-    if (!el || typeof MutationObserver !== "function") return;
-    const mo = new MutationObserver(update);
-    const watched = new Set<Element>([document.documentElement]);
-    const themed = el.closest(".dark, .light");
-    if (themed) watched.add(themed);
-    for (const t of watched) {
-      mo.observe(t, { attributes: true, attributeFilter: ["class"] });
-    }
-    return () => mo.disconnect();
-  }, []);
   const [ready, setReady] = useState(false);
   const [minZoom, setMinZoom] = useState(MIN_ZOOM_FLOOR);
-  const [foundId, setFoundId] = useState<string | null>(null);
-  // Hovering a node highlights its connections, like Find does.
-  const [hoverId, setHoverId] = useState<string | null>(null);
-  const focusId = hoverId ?? foundId;
+  const [filter, setFilter] = useState<MapFilter>("all");
   const appliedRef = useRef(false);
   /**
    * Which view follows a resize: the initial view or the last Fit, until the
@@ -275,7 +467,8 @@ function CanvasInner({
   const hubPos = snapshot.hub ? (target.get(snapshot.hub) ?? null) : null;
   const trayIds = useMemo(() => new Set(layout.tray.ids), [layout]);
 
-  // Canvas size, kept up to date (window resize, a dashboard's grid).
+  // Canvas size, kept up to date (window resize, a dashboard's grid, the
+  // details panel opening beside it).
   useEffect(() => {
     const el = boxRef.current;
     if (!el || typeof ResizeObserver !== "function") return;
@@ -317,6 +510,15 @@ function CanvasInner({
     }
   }, [ready, layout.bounds, hubPos, rf, size]);
 
+  const counts = useMemo(() => filterCounts(snapshot), [snapshot]);
+  // A filter whose chip is gone (the last database left the map): back to All.
+  const activeFilter = visibleFilters(counts).includes(filter) ? filter : "all";
+  const focus = useMemo(
+    () => focusSet(snapshot, selectedId, activeFilter),
+    [snapshot, selectedId, activeFilter]
+  );
+  const hasSelection = selectedId !== null && !!focus && focus.has(selectedId);
+
   const nodes = useMemo<FlowNode[]>(() => {
     const out: FlowNode[] = [];
     const band = layout.tray.band;
@@ -341,20 +543,22 @@ function CanvasInner({
         focusable: false,
       });
     }
+    const w = CARD_WIDTH;
+    const h = CARD_HEIGHT;
     for (const n of snapshot.nodes) {
       const p = shown.get(n.id) ?? target.get(n.id);
       if (!p) continue;
-      const d = nodeSize(n.kind, n.spans);
       const data: ServiceNodeData = {
         label: n.label,
         kind: n.kind,
         spans: n.spans,
         errorRate: n.errorRate,
         active: n.active,
+        latency: n.latency ?? null,
         hub: n.id === snapshot.hub,
-        found: n.id === foundId,
+        selected: hasSelection && n.id === selectedId,
+        dimmed: !!focus && !focus.has(n.id),
         inTray: trayIds.has(n.id),
-        clickable: !!onServiceClick && n.kind === "service",
       };
       out.push({
         id: n.id,
@@ -363,22 +567,22 @@ function CanvasInner({
         data,
         // Fixed size and handles: React Flow keeps the node initialized
         // when this object is rebuilt, instead of hiding it until measured.
-        width: d,
-        height: d,
+        width: w,
+        height: h,
         handles: [
           {
             type: "target",
             position: Position.Left,
             x: 0,
-            y: d / 2 - 0.5,
+            y: h / 2 - 0.5,
             width: 1,
             height: 1,
           },
           {
             type: "source",
             position: Position.Right,
-            x: d - 1,
-            y: d / 2 - 0.5,
+            x: w - 1,
+            y: h / 2 - 0.5,
             width: 1,
             height: 1,
           },
@@ -386,51 +590,88 @@ function CanvasInner({
         draggable: false,
         selectable: false,
         connectable: false,
-        // A clickable node is its own button (ServiceNode); others are images.
+        // The card is its own button (ServiceNode).
         focusable: false,
-        ...(data.clickable ? {} : { ariaRole: "img", ariaLabel: n.label }),
       });
     }
     return out;
-  }, [snapshot, layout, shown, target, foundId, trayIds, onServiceClick]);
+  }, [
+    snapshot,
+    layout,
+    shown,
+    target,
+    selectedId,
+    hasSelection,
+    focus,
+    trayIds,
+  ]);
+
+  const statusOf = useMemo(() => {
+    const m = new Map<string, CardStatus>();
+    for (const n of snapshot.nodes) m.set(n.id, cardStatus(n.latency));
+    return m;
+  }, [snapshot]);
+
+  const zoomPercent = useStore(selectZoomPercent);
 
   const edges = useMemo<Edge[]>(
     () =>
       renderableEdges(snapshot, target).map((e) => {
-        const v = edgeVisual(e);
-        const hl =
-          focusId !== null && (e.source === focusId || e.target === focusId);
-        const color = hl ? EDGE_COLOR_HIGHLIGHT : EDGE_COLOR;
+        const tone = edgeTone(e, statusOf.get(e.target) ?? null);
+        // Out of focus: not an edge of the selected node, or neither end
+        // matches the filter.
+        const dimmed = hasSelection
+          ? e.source !== selectedId && e.target !== selectedId
+          : !!focus && !focus.has(e.source) && !focus.has(e.target);
+        const v = edgeVisual(e, tone, dimmed);
+        const a = target.get(e.source);
+        const b = target.get(e.target);
+        const around =
+          trayIds.has(e.source) &&
+          trayIds.has(e.target) &&
+          !!a &&
+          !!b &&
+          needsTrayRoute(a, b);
+        // The numbers are read out only: the line itself carries none.
+        const numbers = e.active ? edgeLabel(e) : null;
         return {
           id: e.id,
           source: e.source,
           target: e.target,
+          ...(around ? { type: "tray" } : {}),
           className: [
             "sm-edge",
+            `sm-edge-${tone}`,
             e.active ? "" : "sm-edge-dim",
+            dimmed ? "sm-edge-out-of-focus" : "",
             e.virtual ? "sm-edge-virtual" : "",
           ]
             .filter(Boolean)
             .join(" "),
           style: {
-            stroke: color,
+            stroke: EDGE_TONE_COLOR[tone],
             strokeWidth: v.strokeWidth,
-            opacity: hl ? 1 : v.opacity,
+            strokeLinecap: "round",
+            opacity: v.opacity,
             strokeDasharray: v.strokeDasharray,
           },
-          markerEnd: {
-            type: MarkerType.ArrowClosed,
-            color,
-            width: 10,
-            height: 10,
-            markerUnits: "userSpaceOnUse",
-          },
+          // The arrowhead says who calls whom.
+          markerEnd: `${flowId}-arrow-${tone}`,
           focusable: false,
           selectable: false,
-          ariaLabel: `${e.source} to ${e.target}: ${e.calls.toLocaleString("en-US")} calls in the past 60 min`,
+          ariaLabel: `${e.source} to ${e.target}: ${e.calls.toLocaleString("en-US")} calls in the past 60 min${numbers?.errors ? `, ${numbers.errors} failed` : ""}`,
         };
       }),
-    [snapshot, target, focusId]
+    [
+      snapshot,
+      target,
+      selectedId,
+      hasSelection,
+      focus,
+      statusOf,
+      trayIds,
+      flowId,
+    ]
   );
 
   const findItems = useMemo<FindItem[]>(
@@ -455,33 +696,33 @@ function CanvasInner({
 
   const duration = () => (prefersReducedMotion() ? 0 : SHIFT_TWEEN_MS);
 
+  // Find selects the node (its details open) and brings it to the centre.
   const onFind = useCallback(
     (item: FindItem) => {
       autoViewRef.current = null;
-      setFoundId(item.id);
+      onSelect?.(item.id);
       void rf.setCenter(item.x, item.y, {
         zoom: Math.max(rf.getZoom(), 1),
         duration: duration(),
       });
     },
-    [rf]
+    [rf, onSelect]
   );
 
+  // A click (or Enter / Space) on the selected card deselects it.
+  const toggle = useCallback(
+    (id: string) => onSelect?.(id === selectedId ? null : id),
+    [onSelect, selectedId]
+  );
   const onNodeClick = useCallback(
     (_: unknown, node: FlowNode) => {
-      if (node.type !== "service" || !onServiceClick) return;
-      // A service node's id is the service name.
-      if ((node.data as ServiceNodeData).kind === "service") {
-        onServiceClick(node.id);
-      }
+      if (node.type === "service") toggle(node.id);
     },
-    [onServiceClick]
+    [toggle]
   );
-
-  const onNodeMouseEnter = useCallback((_: unknown, node: FlowNode) => {
-    if (node.type === "service") setHoverId(node.id);
-  }, []);
-  const onNodeMouseLeave = useCallback(() => setHoverId(null), []);
+  const onPaneClick = useCallback(() => {
+    if (selectedId !== null) onSelect?.(null);
+  }, [onSelect, selectedId]);
 
   const onFit = useCallback(() => {
     if (!layout.bounds) return;
@@ -492,35 +733,67 @@ function CanvasInner({
     );
   }, [rf, layout.bounds, minZoom]);
 
+  const width = (size ?? measure(boxRef.current)).width;
+  const showFilters = filtersFit(width);
+  const zoomButton =
+    "flex h-7 w-[30px] items-center justify-center rounded-md hover:brightness-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400";
+
   return (
     <div
       ref={boxRef}
-      className="sm-canvas relative w-full overflow-hidden rounded-lg border border-border bg-background"
-      style={{ height }}
+      className="sm-canvas relative w-full overflow-hidden"
+      style={
+        {
+          ...MAP_THEME[colorMode],
+          height,
+          background: COLOR.bg,
+        } as CSSProperties
+      }
     >
-      {/* The controls sit before the canvas in the DOM, so they come first
-        in tab order; placed like React Flow panels. */}
-      <div className="sm-panel absolute left-0 top-0 z-10 m-[15px]">
-        <FindBox
-          width={findBoxWidth((size ?? measure(boxRef.current)).width)}
-          items={findItems}
-          onFind={onFind}
-          onClear={() => setFoundId(null)}
-        />
-      </div>
-      <div className="sm-panel absolute right-0 top-0 z-10 m-[15px]">
-        <div className="flex gap-1">
-          <button
-            type="button"
-            aria-label="Zoom in"
-            onClick={() => {
-              autoViewRef.current = null;
-              void rf.zoomIn({ duration: duration() });
-            }}
-            className="rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground hover:bg-muted"
-          >
-            +
-          </button>
+      {/* The arrowheads: one per edge colour, sized in px (not line widths). */}
+      <svg className="pointer-events-none absolute h-0 w-0" aria-hidden="true">
+        <defs>
+          {(Object.keys(EDGE_TONE_COLOR) as EdgeTone[]).map((tone) => (
+            <marker
+              key={tone}
+              id={`${flowId}-arrow-${tone}`}
+              viewBox={`0 0 ${ARROW_SIZE} ${ARROW_SIZE}`}
+              markerWidth={ARROW_SIZE}
+              markerHeight={ARROW_SIZE}
+              refX={ARROW_SIZE}
+              refY={ARROW_SIZE / 2}
+              orient="auto-start-reverse"
+              markerUnits="userSpaceOnUse"
+            >
+              <path
+                d={`M0 0l${ARROW_SIZE} ${ARROW_SIZE / 2}-${ARROW_SIZE} ${ARROW_SIZE / 2}z`}
+                style={{ fill: EDGE_TONE_COLOR[tone] }}
+              />
+            </marker>
+          ))}
+        </defs>
+      </svg>
+      {/* The toolbar sits before the canvas in the DOM, so it comes first in
+        tab order. Only its controls take clicks; the gaps pan the map. */}
+      <div className="sm-toolbar pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-between gap-2 px-6 py-4">
+        <div className="pointer-events-auto flex min-w-0 items-center gap-2">
+          <FindBox
+            width={findBoxWidth(width)}
+            items={findItems}
+            onFind={onFind}
+          />
+          {showFilters && (
+            <Filters
+              counts={counts}
+              value={activeFilter}
+              onChange={setFilter}
+            />
+          )}
+        </div>
+        <div
+          className="sm-zoom pointer-events-auto flex h-[30px] shrink-0 items-center rounded-md px-px"
+          style={CONTROL_STYLE}
+        >
           <button
             type="button"
             aria-label="Zoom out"
@@ -528,25 +801,50 @@ function CanvasInner({
               autoViewRef.current = null;
               void rf.zoomOut({ duration: duration() });
             }}
-            className="rounded-md border border-border bg-background px-2 py-1 text-sm text-foreground hover:bg-muted"
+            className={zoomButton}
           >
-            −
+            <MinusIcon size={14} color={COLOR.icon} />
           </button>
+          <span
+            className="sm-zoom-level min-w-8 text-center text-[12px] leading-[15px] tabular-nums"
+            style={{ color: COLOR.muted }}
+            aria-label={`Zoom ${zoomPercent}%`}
+          >
+            {zoomPercent}%
+          </span>
+          <button
+            type="button"
+            aria-label="Zoom in"
+            onClick={() => {
+              autoViewRef.current = null;
+              void rf.zoomIn({ duration: duration() });
+            }}
+            className={zoomButton}
+          >
+            <PlusIcon size={14} color={COLOR.icon} />
+          </button>
+          <span
+            className="h-4 w-px shrink-0"
+            style={{ background: COLOR.border }}
+            aria-hidden="true"
+          />
           <button
             type="button"
             onClick={onFit}
-            className="rounded-md border border-border bg-background px-2.5 py-1 text-sm text-foreground hover:bg-muted"
+            className="flex h-7 items-center rounded-md px-2.5 text-[12.5px] leading-[15px] font-medium hover:brightness-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400"
+            style={{ color: COLOR.text }}
           >
             Fit
           </button>
         </div>
       </div>
-      <ServiceClickContext.Provider value={onServiceClick}>
+      <NodeSelectContext.Provider value={toggle}>
         <ReactFlow<FlowNode, Edge>
           id={flowId}
           nodes={nodes}
           edges={edges}
           nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
           nodeOrigin={[0.5, 0.5]}
           onInit={() => setReady(true)}
           onlyRenderVisibleElements
@@ -555,29 +853,31 @@ function CanvasInner({
           elementsSelectable={false}
           edgesFocusable={false}
           nodesFocusable={false}
-          // Nothing is selectable or movable: no "press Enter to select" hint.
+          // Nothing is movable, and cards are their own buttons: no "press
+          // Enter to select" hint.
           disableKeyboardA11y
           minZoom={minZoom}
           maxZoom={MAX_ZOOM}
           colorMode={colorMode}
           zoomOnDoubleClick={false}
           onNodeClick={onNodeClick}
-          onNodeMouseEnter={onNodeMouseEnter}
-          onNodeMouseLeave={onNodeMouseLeave}
+          onPaneClick={onPaneClick}
           onMoveStart={(event) => {
             // A pan or zoom by the user (programmatic moves have no event).
             if (event) autoViewRef.current = null;
           }}
           proOptions={{ hideAttribution: true }}
+          style={{ background: "transparent" }}
         >
           <Background
             variant={BackgroundVariant.Dots}
             gap={24}
-            size={1}
-            color={DOT_COLOR[colorMode]}
+            size={1.5}
+            color="var(--sm-dot)"
+            bgColor={COLOR.bg}
           />
         </ReactFlow>
-      </ServiceClickContext.Provider>
+      </NodeSelectContext.Provider>
     </div>
   );
 }

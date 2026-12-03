@@ -1,11 +1,16 @@
 /**
  * @vitest-environment jsdom
  */
-import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { fixtureFrames } from "../layout/fixtures.js";
 import { updateLayout } from "../layout/layout-d.js";
-import { FindBox, findMatches, type FindItem } from "./FindBox.js";
+import {
+  FindBox,
+  findMatches,
+  findShortcutText,
+  type FindItem,
+} from "./FindBox.js";
 
 /** Find items for shop20 frame 1, exactly as the canvas builds them. */
 function shopItems(): { items: FindItem[]; trayIds: Set<string> } {
@@ -26,6 +31,11 @@ function shopItems(): { items: FindItem[]; trayIds: Set<string> } {
   });
   return { items, trayIds };
 }
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("FindBox", () => {
   it("ArrowDown with no matches still lets Enter pick a match that appears later", () => {
@@ -150,5 +160,100 @@ describe("FindBox", () => {
     expect(screen.getByText("No match")).toBeTruthy();
     fireEvent.change(input, { target: { value: "" } });
     expect(onClear).toHaveBeenCalled();
+  });
+
+  it("is 224 px wide unless told otherwise", () => {
+    const { container } = render(<FindBox items={[]} onFind={() => {}} />);
+    expect(container.querySelector<HTMLElement>(".sm-find")!.style.width).toBe(
+      "224px"
+    );
+  });
+
+  it("Escape closes the list but keeps the query", () => {
+    const { items } = shopItems();
+    render(<FindBox items={items} onFind={() => {}} />);
+    const input = screen.getByRole("combobox") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "cat" } });
+    expect(screen.getByRole("listbox")).toBeTruthy();
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(input.getAttribute("aria-expanded")).toBe("false");
+    expect(input.value).toBe("cat");
+  });
+
+  describe("shortcut", () => {
+    const platform = (value: string) =>
+      vi.spyOn(navigator, "platform", "get").mockReturnValue(value);
+
+    it("is shown as ⌘K on Apple devices and Ctrl K elsewhere, while the box is empty", () => {
+      platform("MacIntel");
+      expect(findShortcutText()).toBe("⌘K");
+      platform("Win32");
+      expect(findShortcutText()).toBe("Ctrl K");
+      platform("Linux x86_64");
+      expect(findShortcutText()).toBe("Ctrl K");
+
+      const { container } = render(<FindBox items={[]} onFind={() => {}} />);
+      expect(container.querySelector("kbd")!.textContent).toBe("Ctrl K");
+      fireEvent.change(screen.getByRole("combobox"), {
+        target: { value: "x" },
+      });
+      expect(container.querySelector("kbd")).toBeNull();
+      expect(
+        screen.getByRole("combobox").getAttribute("aria-keyshortcuts")
+      ).toBe("Meta+K Control+K");
+    });
+
+    it("Ctrl+K and ⌘K focus the box from anywhere on the page and select what is in it", () => {
+      render(
+        <>
+          <button type="button">elsewhere</button>
+          <FindBox items={[]} onFind={() => {}} />
+        </>
+      );
+      const input = screen.getByRole("combobox") as HTMLInputElement;
+      fireEvent.change(input, { target: { value: "cart" } });
+      const other = screen.getByRole("button", { name: "elsewhere" });
+      other.focus();
+      expect(document.activeElement).toBe(other);
+
+      // fireEvent returns false when the handler called preventDefault.
+      expect(fireEvent.keyDown(other, { key: "k", ctrlKey: true })).toBe(false);
+      expect(document.activeElement).toBe(input);
+      expect(input.selectionStart).toBe(0);
+      expect(input.selectionEnd).toBe(4);
+
+      other.focus();
+      expect(fireEvent.keyDown(other, { key: "K", metaKey: true })).toBe(false);
+      expect(document.activeElement).toBe(input);
+    });
+
+    it("ignores K without Ctrl or ⌘, and with Alt or Shift added", () => {
+      render(<FindBox items={[]} onFind={() => {}} />);
+      const input = screen.getByRole("combobox");
+      for (const mods of [
+        {},
+        { shiftKey: true },
+        { ctrlKey: true, shiftKey: true },
+        { metaKey: true, altKey: true },
+      ]) {
+        expect(fireEvent.keyDown(document.body, { key: "k", ...mods })).toBe(
+          true
+        );
+        expect(document.activeElement).not.toBe(input);
+      }
+      // Ctrl with another key does nothing either.
+      fireEvent.keyDown(document.body, { key: "j", ctrlKey: true });
+      expect(document.activeElement).not.toBe(input);
+    });
+
+    it("stops listening when the box goes away", () => {
+      const { unmount } = render(<FindBox items={[]} onFind={() => {}} />);
+      unmount();
+      expect(
+        fireEvent.keyDown(document.body, { key: "k", ctrlKey: true })
+      ).toBe(true);
+    });
   });
 });

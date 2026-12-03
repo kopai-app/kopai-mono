@@ -15,6 +15,7 @@ const BASE_FILTERS: SearchFormValues = {
   service: "api-gateway",
   operation: "",
   tags: "",
+  errorsOnly: false,
   lookback: "",
   minDuration: "",
   maxDuration: "",

@@ -1,150 +1,242 @@
-/** Legend for the Service Map: shapes, hub, error cue, line thickness, dimming, virtual edges. */
-import type { ReactNode } from "react";
-import {
-  DIM_OPACITY,
-  EDGE_COLOR,
-  VIRTUAL_DASH,
-  VIRTUAL_FILL,
-  VIRTUAL_STROKE,
-} from "./edge-style.js";
+/**
+ * Legend of the Service Map, laid over the bottom of the canvas: what the
+ * dot colours mean, what the lines mean, and a "How these
+ * numbers are calculated" panel with every window and rule in plain words
+ * plus the scan's own figures (spans read, coverage, skipped rows).
+ *
+ * The three dot states and the line entries are always listed. Two states
+ * the map can also show are listed only while a card shows them: a slower
+ * than usual average, and a node with no recent calls.
+ */
+import { useEffect, useId, useRef, useState } from "react";
+import { FAILING_ERROR_RATE, FAILING_MIN_ERRORS } from "../engine/config.js";
+import type { ServiceMapSnapshot } from "../engine/types.js";
+import { cardText } from "./card-text.js";
+import { COLOR } from "./edge-style.js";
+import { HelpIcon } from "./icons.js";
+import { detailLines } from "./ServiceMapHeader.js";
 
-const SVC_FILL = "hsl(210 70% 50% / 0.35)";
-const SVC_STROKE = "hsl(210 70% 50%)";
+/** The states beyond the always-listed ones that the legend has to explain. */
+export interface LegendContent {
+  /** At least one card shows a slower-than-usual average. */
+  slow: boolean;
+  /** At least one card has a grey dot (no recent calls, no timing, no traffic). */
+  quiet: boolean;
+}
 
-function Swatch({ children }: { children: ReactNode }) {
+const NOTHING_EXTRA: LegendContent = { slow: false, quiet: false };
+
+/** Which optional entries this snapshot needs. */
+export function legendContent(s: ServiceMapSnapshot): LegendContent {
+  let slow = false;
+  let quiet = false;
+  for (const n of s.nodes) {
+    const t = cardText(n.latency, n.active, n.kind);
+    if (t.slow) slow = true;
+    if (t.status === "idle" || t.status === "unknown") quiet = true;
+  }
+  return { slow, quiet };
+}
+
+const PERCENT = `${Math.round(FAILING_ERROR_RATE * 100)}%`;
+
+export const LEGEND_TEXT = {
+  healthy: "Healthy",
+  failing: `Failing · ${PERCENT} or more of calls failed`,
+  warn: `Errors, but fewer than ${FAILING_MIN_ERRORS} calls`,
+  quiet: "No recent calls",
+  slow: "Slower than usual",
+  calls: "Calls · thicker = more",
+  inferred: "Inferred from the caller",
+  help: "How these numbers are calculated",
+} as const;
+
+/** The "How these numbers are calculated" panel, in plain words. */
+export const HELP_SECTIONS: readonly {
+  title: string;
+  lines: readonly string[];
+}[] = [
+  {
+    title: "Cards · last 10 min",
+    lines: [
+      "REQ: requests a service received per minute (its server and consumer spans). CALLS: for a database, queue or external API, the calls services made to it; for a service that receives no requests, the calls it made.",
+      "AVG: average response time of those requests or calls. It turns amber when it is at least 1.5 times the usual average of the past 60 min.",
+      "ERRORS: share of those requests or calls that failed.",
+      `Red dot: ${PERCENT} or more failed, and at least ${FAILING_MIN_ERRORS} calls. Amber dot: ${PERCENT} or more failed, but fewer than ${FAILING_MIN_ERRORS} calls. Grey dot: no calls in the last 10 min.`,
+    ],
+  },
+  {
+    title: "Lines · past 60 min",
+    lines: [
+      "A line shows who calls whom; the arrow points at the service that is called. A thicker line carries more calls.",
+      "Select a card to see the numbers of each of its connections: the calls, their average response time and the share that failed.",
+      "A solid line is counted from traces that pass through both services. A dashed line is inferred from the caller's outgoing spans (database, queue and external API calls).",
+      "A line is red when its calls fail or the service it points to is failing, amber for a few failures.",
+    ],
+  },
+];
+
+function Dot({ color }: { color: string }) {
   return (
-    <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-      {children}
-    </svg>
+    <span
+      className="inline-block h-[7px] w-[7px] shrink-0 rounded-full"
+      style={{ background: color }}
+      aria-hidden="true"
+    />
   );
 }
 
-export function Legend() {
+const ITEM = "flex shrink-0 items-center gap-[7px]";
+const ROW = "flex flex-wrap items-center gap-x-[18px] gap-y-1";
+
+function HelpToggle({ snapshot }: { snapshot?: ServiceMapSnapshot | null }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const root = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    const onDown = (e: MouseEvent) => {
+      if (root.current && !root.current.contains(e.target as Node))
+        setOpen(false);
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onDown);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onDown);
+    };
+  }, [open]);
   return (
-    <ul
-      className="sm-legend flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground"
-      aria-label="Legend"
-    >
-      <li className="flex items-center gap-1.5">
-        <Swatch>
-          <circle
-            cx="9"
-            cy="9"
-            r="7"
-            fill={SVC_FILL}
-            stroke={SVC_STROKE}
-            strokeWidth="1.6"
-          />
-        </Swatch>
-        Service (size = spans)
-      </li>
-      <li className="flex items-center gap-1.5">
-        <Swatch>
-          <rect
-            x="2"
-            y="2"
-            width="14"
-            height="14"
-            rx="3"
-            fill={VIRTUAL_FILL}
-            stroke={VIRTUAL_STROKE}
-            strokeWidth="1.6"
-          />
-        </Swatch>
-        Database / cache
-      </li>
-      <li className="flex items-center gap-1.5">
-        <Swatch>
-          <polygon
-            points="9,1.5 16.5,9 9,16.5 1.5,9"
-            fill={VIRTUAL_FILL}
-            stroke={VIRTUAL_STROKE}
-            strokeWidth="1.6"
-          />
-        </Swatch>
-        Queue / topic
-      </li>
-      <li className="flex items-center gap-1.5">
-        <Swatch>
-          <circle
-            cx="9"
-            cy="9"
-            r="7"
-            fill={VIRTUAL_FILL}
-            stroke={VIRTUAL_STROKE}
-            strokeWidth="1.6"
-            strokeDasharray="3 2.5"
-          />
-        </Swatch>
-        External API
-      </li>
-      <li className="flex items-center gap-1.5">
-        <Swatch>
-          <circle
-            cx="9"
-            cy="9"
-            r="7.5"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-          />
-          <circle cx="9" cy="9" r="4.5" fill={SVC_FILL} stroke={SVC_STROKE} />
-        </Swatch>
-        Centre (busiest connected service)
-      </li>
-      <li className="flex items-center gap-1.5">
-        <svg width="28" height="10" aria-hidden="true">
-          <line
-            x1="0"
-            y1="2"
-            x2="28"
-            y2="2"
-            stroke={EDGE_COLOR}
-            strokeWidth="1"
-          />
-          <line
-            x1="0"
-            y1="7"
-            x2="28"
-            y2="7"
-            stroke={EDGE_COLOR}
-            strokeWidth="3.5"
-          />
-        </svg>
-        Line thickness = calls in the past 60 min (sampled)
-      </li>
-      <li
-        className="flex items-center gap-1.5"
-        title="Database, queue and external API connections come from client and producer span attributes (peer.service, db.system.name, messaging.destination.name, server.address). A server.address that names a host with no instrumented service also shows up as an external API."
+    <li ref={root} className="relative shrink-0" data-legend="help">
+      <button
+        type="button"
+        data-testid="sm-details-toggle"
+        aria-expanded={open}
+        aria-controls={id}
+        onClick={() => setOpen((o) => !o)}
+        className="pointer-events-auto flex items-center gap-[5px] rounded-sm hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400"
+        style={{ color: COLOR.muted }}
       >
-        <svg width="28" height="10" aria-hidden="true">
-          <line
-            x1="0"
-            y1="5"
-            x2="28"
-            y2="5"
-            stroke={EDGE_COLOR}
-            strokeWidth="2"
-            strokeDasharray={VIRTUAL_DASH}
+        <HelpIcon size={13} color={COLOR.dim} />
+        {LEGEND_TEXT.help}
+      </button>
+      {open && (
+        <div
+          id={id}
+          data-testid="sm-details"
+          role="region"
+          aria-label={LEGEND_TEXT.help}
+          className="pointer-events-auto absolute bottom-full left-0 z-30 mb-2 flex max-h-[min(70vh,520px)] w-[420px] max-w-[calc(100vw-48px)] flex-col gap-3 overflow-auto rounded-lg p-4 text-[12px] leading-[18px] shadow-xl"
+          style={{
+            background: COLOR.surface,
+            boxShadow: `0 0 0 1px ${COLOR.border}, 0 12px 32px rgb(0 0 0 / 0.4)`,
+            color: COLOR.muted,
+          }}
+        >
+          {HELP_SECTIONS.map((sec) => (
+            <section key={sec.title} className="flex flex-col gap-1.5">
+              <h3
+                className="text-[11px] font-semibold tracking-[0.6px] uppercase"
+                style={{ color: COLOR.dim }}
+              >
+                {sec.title}
+              </h3>
+              {sec.lines.map((line) => (
+                <p key={line}>{line}</p>
+              ))}
+            </section>
+          ))}
+          {snapshot && (
+            <section className="flex flex-col gap-1.5">
+              <h3
+                className="text-[11px] font-semibold tracking-[0.6px] uppercase"
+                style={{ color: COLOR.dim }}
+              >
+                This map
+              </h3>
+              <ul className="flex flex-col gap-1 tabular-nums">
+                {detailLines(snapshot).map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+export interface LegendProps {
+  /** The map on screen: decides the optional entries and fills the help panel. */
+  snapshot?: ServiceMapSnapshot | null;
+}
+
+export function Legend({ snapshot }: LegendProps = {}) {
+  const extra = snapshot ? legendContent(snapshot) : NOTHING_EXTRA;
+  return (
+    <div
+      className="sm-legend pointer-events-none flex flex-col gap-1.5 px-6 py-3 text-[11.5px] leading-[14px]"
+      style={{ color: COLOR.dim }}
+    >
+      <ul className={ROW} aria-label="Legend: card states">
+        <li className={ITEM} data-legend="ok">
+          <Dot color={COLOR.success} />
+          {LEGEND_TEXT.healthy}
+        </li>
+        <li className={ITEM} data-legend="failing">
+          <Dot color={COLOR.danger} />
+          {LEGEND_TEXT.failing}
+        </li>
+        <li className={ITEM} data-legend="warn">
+          <Dot color={COLOR.warning} />
+          {LEGEND_TEXT.warn}
+        </li>
+        {extra.quiet && (
+          <li className={ITEM} data-legend="quiet">
+            <Dot color={COLOR.dim} />
+            {LEGEND_TEXT.quiet}
+          </li>
+        )}
+        {extra.slow && (
+          <li className={ITEM} data-legend="slow">
+            <span
+              className="text-[10px] font-medium tracking-[0.5px]"
+              style={{ color: COLOR.warning }}
+              aria-hidden="true"
+            >
+              AVG
+            </span>
+            {LEGEND_TEXT.slow}
+          </li>
+        )}
+      </ul>
+      <ul className={ROW} aria-label="Legend: lines">
+        <li className={ITEM} data-legend="edges">
+          <span
+            className="inline-block h-0.5 w-[18px]"
+            style={{ background: COLOR.dim }}
+            aria-hidden="true"
           />
-        </svg>
-        Dashed = inferred from client spans
-      </li>
-      <li className="flex items-center gap-1.5">
-        <span style={{ opacity: DIM_OPACITY }} aria-hidden="true">
-          <Swatch>
-            <circle
-              cx="9"
-              cy="9"
-              r="7"
-              fill={SVC_FILL}
-              stroke={SVC_STROKE}
-              strokeWidth="1.6"
-            />
-          </Swatch>
-        </span>
-        Dimmed = no traffic in the past 60 min
-      </li>
-    </ul>
+          {LEGEND_TEXT.calls}
+        </li>
+        <li className={ITEM} data-legend="inferred">
+          <span className="flex items-center gap-[3px]" aria-hidden="true">
+            {[0, 1, 2].map((i) => (
+              <span
+                key={i}
+                className="inline-block h-0.5 w-1"
+                style={{ background: COLOR.dim }}
+              />
+            ))}
+          </span>
+          {LEGEND_TEXT.inferred}
+        </li>
+        <HelpToggle snapshot={snapshot} />
+      </ul>
+    </div>
   );
 }

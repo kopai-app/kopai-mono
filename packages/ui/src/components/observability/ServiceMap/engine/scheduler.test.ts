@@ -19,6 +19,8 @@ import {
   filterOf,
   isBackward,
   isForward,
+  isLatencyAgg,
+  isSeedAgg,
   isProbePage,
   pairRows,
   row,
@@ -200,9 +202,9 @@ describe("shared budget and stop rule (Q11, A6, PD-8)", () => {
     // Live ticks and the 5-min seed refresh keep running, uncounted.
     const live = mock.calls.slice(before);
     expect(live.filter(isForward).length).toBeGreaterThanOrEqual(30);
-    expect(live.filter((c) => c.method === "queryTracesAggregate").length).toBe(
-      2
-    );
+    expect(live.filter(isSeedAgg).length).toBe(2);
+    // Latency refreshes (2 aggregates each, every 60 s) are on top.
+    expect(live.filter(isLatencyAgg).length).toBeGreaterThanOrEqual(10);
     engine.stop();
   });
 
@@ -709,7 +711,9 @@ describe("failing seed (never blocks the scan or the forward poll)", () => {
     // Close to one tick every 10 s despite the seed retries in between.
     expect(fwd.length).toBeGreaterThanOrEqual(50);
     // The seed is still retried, a few tries at a time.
-    const aggLive = mock.calls.filter((c) => isAgg(c) && c.startMs >= liveAt);
+    const aggLive = mock.calls.filter(
+      (c) => isSeedAgg(c) && c.startMs >= liveAt
+    );
     expect(aggLive.length).toBeGreaterThan(3);
     engine.stop();
   });
@@ -726,7 +730,7 @@ describe("failing seed (never blocks the scan or the forward poll)", () => {
     const liveAt = clock.now();
     await clock.advance(20 * 60_000);
     const starts = mock.calls
-      .filter((c) => isAgg(c) && c.startMs >= liveAt)
+      .filter((c) => isSeedAgg(c) && c.startMs >= liveAt)
       .map((c) => c.startMs);
     // One try per refresh cycle: consecutive tries are never back to back.
     const gaps = starts.slice(1).map((t, i) => t - starts[i]!);
@@ -760,6 +764,118 @@ describe("failing seed (never blocks the scan or the forward poll)", () => {
     // The last good seed is kept: both seeded services are still nodes.
     const ids = engine.getSnapshot()?.nodes.map((n) => n.id) ?? [];
     expect(ids).toEqual(expect.arrayContaining(["a", "b"]));
+    engine.stop();
+  });
+});
+
+describe("live latency refresh", () => {
+  it("fetches latency once on entering live and again every 60 s", async () => {
+    const { engine, mock, untilPhase, clock } = setup({
+      seed: (w) => (w === "nodes" ? seedNodeRows({ a: 10, b: 5 }) : []),
+      backward: abPages(2),
+    });
+    engine.start();
+    // No latency request before live (the seed phase is untouched).
+    await clock.runUntil(() => engine.stats().phase !== "seeding");
+    expect(mock.calls.filter(isLatencyAgg)).toHaveLength(0);
+    await untilPhase("live", 6 * M_MS);
+    await clock.advance(5_000);
+    const first = mock.calls.filter(isLatencyAgg);
+    expect(first).toHaveLength(2);
+    expect(first[0]?.arg).toMatchObject({
+      dimensions: ["service.name", "SpanKind"],
+    });
+    expect(first[1]?.arg).toMatchObject({ filters: [{ column: "SpanKind" }] });
+    await clock.advance(60_000);
+    expect(mock.calls.filter(isLatencyAgg)).toHaveLength(4);
+    engine.stop();
+  });
+
+  it("puts parsed latency on the snapshot nodes", async () => {
+    const { engine, untilPhase, clock } = setup({
+      seed: (w) => (w === "nodes" ? seedNodeRows({ a: 10, b: 5 }) : []),
+      latency: (which) =>
+        which === "services"
+          ? [
+              {
+                "service.name": "a",
+                SpanKind: "Server",
+                calls: 4,
+                avgNs: 20_000_000,
+                errRate: 0,
+              },
+            ]
+          : [],
+      backward: abPages(2),
+    });
+    engine.start();
+    await untilPhase("live", 6 * M_MS);
+    await clock.advance(5_000);
+    const nodes = engine.getSnapshot()?.nodes ?? [];
+    expect(nodes.find((n) => n.id === "a")?.latency?.currentMs).toBeCloseTo(20);
+    expect(nodes.find((n) => n.id === "b")?.latency).toBeNull();
+    engine.stop();
+  });
+
+  it("a failing latency fetch keeps the poll and seed refresh running and retries next cycle", async () => {
+    let down = true;
+    const { engine, mock, untilPhase, clock } = setup({
+      seed: (w) => (w === "nodes" ? seedNodeRows({ a: 10, b: 5 }) : []),
+      latency: (which) =>
+        which === "services"
+          ? [
+              {
+                "service.name": "a",
+                SpanKind: "Server",
+                calls: 4,
+                avgNs: 20_000_000,
+                errRate: 0,
+              },
+            ]
+          : [],
+      fail: (call) => {
+        if (down && isLatencyAgg(call)) throw new Error("latency down");
+      },
+      backward: abPages(2),
+    });
+    engine.start();
+    await untilPhase("live", 6 * M_MS);
+    const liveAt = clock.now();
+    await clock.advance(3 * 60_000);
+    // One try per cycle (the services aggregate fails, the virtual one is skipped).
+    const tries = mock.calls.filter(
+      (c) => isLatencyAgg(c) && c.startMs >= liveAt
+    );
+    expect(tries.length).toBeGreaterThanOrEqual(3);
+    expect(tries.length).toBeLessThanOrEqual(4);
+    const fwd = mock.calls.filter((c) => isForward(c) && c.startMs >= liveAt);
+    expect(fwd.length).toBeGreaterThanOrEqual(15);
+    expect(
+      engine.getSnapshot()?.nodes.find((n) => n.id === "a")?.latency
+    ).toBeNull();
+    // Recovers on a later cycle; a later failure keeps the last good latency.
+    down = false;
+    await clock.advance(70_000);
+    const good = engine.getSnapshot()?.nodes.find((n) => n.id === "a")?.latency;
+    expect(good?.currentMs).toBeCloseTo(20);
+    down = true;
+    await clock.advance(130_000);
+    expect(
+      engine.getSnapshot()?.nodes.find((n) => n.id === "a")?.latency
+    ).toEqual(good);
+    engine.stop();
+  });
+
+  it("latency requests are not counted against the scan budget", async () => {
+    const { engine, untilPhase, clock } = setup({
+      seed: (w) => (w === "nodes" ? seedNodeRows({ a: 10, b: 5 }) : []),
+      backward: abPages(500),
+    });
+    engine.start();
+    await untilPhase("live", 6 * M_MS);
+    const n = engine.stats().scanRequests;
+    await clock.advance(5 * 60_000);
+    expect(engine.stats().scanRequests).toBe(n);
     engine.stop();
   });
 });

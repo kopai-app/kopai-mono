@@ -14,6 +14,8 @@ export interface SearchFormValues {
   service: string;
   operation: string;
   tags: string;
+  /** Only traces with a failed span (of the service, if one is chosen). */
+  errorsOnly: boolean;
   lookback: string;
   minDuration: string;
   maxDuration: string;
@@ -29,6 +31,7 @@ export function filtersKey(values: SearchFormValues): string {
     values.service,
     values.operation,
     values.tags,
+    values.errorsOnly,
     values.lookback,
     values.minDuration,
     values.maxDuration,
@@ -75,6 +78,9 @@ export function SearchForm({
   const [service, setService] = useState(initialValues?.service ?? "");
   const [operation, setOperation] = useState(initialValues?.operation ?? "");
   const [tags, setTags] = useState(initialValues?.tags ?? "");
+  const [errorsOnly, setErrorsOnly] = useState(
+    initialValues?.errorsOnly ?? false
+  );
   const [lookback, setLookback] = useState(initialValues?.lookback ?? "");
   const [minDuration, setMinDuration] = useState(
     initialValues?.minDuration ?? ""
@@ -97,6 +103,7 @@ export function SearchForm({
       service,
       operation,
       tags,
+      errorsOnly,
       lookback,
       minDuration,
       maxDuration,
@@ -157,6 +164,21 @@ export function SearchForm({
           rows={3}
           className={`${inputClass} placeholder:text-muted-foreground/50 resize-y`}
         />
+      </label>
+
+      {/* Errors only */}
+      <label className="flex items-center gap-2">
+        <input
+          type="checkbox"
+          checked={errorsOnly}
+          onChange={(e) => setErrorsOnly(e.target.checked)}
+          className="h-3.5 w-3.5 accent-foreground"
+        />
+        <span className="text-xs text-muted-foreground">
+          {service
+            ? `Only traces where ${service} had an error`
+            : "Only traces with an error"}
+        </span>
       </label>
 
       {/* Lookback */}

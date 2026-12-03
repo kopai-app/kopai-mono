@@ -1,5 +1,11 @@
 import { KopaiClient } from "@kopai/sdk";
 import { M_MS } from "../engine/config.js";
+import {
+  fetchNodeDetails,
+  NO_DETAILS,
+  type NodeDetails,
+  type NodeDetailsRequest,
+} from "../engine/details.js";
 import { createServiceMapEngine, systemClock } from "../engine/engine.js";
 import type { LayoutSlot } from "../components/ServiceMap.js";
 import type { ServiceMapClient, ServiceMapSnapshot } from "../engine/types.js";
@@ -50,6 +56,8 @@ export interface ServiceMapSessionHandle {
   subscribe(listener: () => void): () => void;
   getSnapshot(): ServiceMapSnapshot | null;
   retry(): void;
+  /** Extra numbers about one service node, fetched on demand. */
+  details(request: NodeDetailsRequest): Promise<NodeDetails>;
   /** Which transport runs the engine (diagnostics, tests). */
   transport(): TransportKind;
   /** Drops this handle's reference. Idempotent. */
@@ -140,8 +148,21 @@ class Session {
   private readonly listeners = new Set<() => void>();
   private transport: Transport | null = null;
   private worker: Worker | null = null;
+  /** The client of the in-process engine (none while a worker runs it). */
+  private localClient: ServiceMapClient | null = null;
   /** Commands sent while the worker is still loading. */
   private queued: EngineCommand[] = [];
+  /** Detail requests sent to the worker and not answered yet, by id. */
+  private readonly pendingDetails = new Map<
+    number,
+    { request: NodeDetailsRequest; resolve: (d: NodeDetails) => void }
+  >();
+  /** Detail requests made while the worker is still loading. */
+  private waitingDetails: {
+    request: NodeDetailsRequest;
+    resolve: (d: NodeDetails) => void;
+  }[] = [];
+  private nextDetailsId = 1;
   private hidden = false;
   /** No view uses the session: paused until one acquires it again. */
   private idle = false;
@@ -188,6 +209,7 @@ class Session {
   private startInProcess(client: ServiceMapClient): void {
     if (this.disposed) return;
     this.kind = "in-process";
+    this.localClient = client;
     this.transport = inProcessTransport(
       client,
       (s) => this.publish(s),
@@ -207,6 +229,11 @@ class Session {
       const m = e.data;
       if (m?.type === "snapshot") this.publish(m.snapshot);
       else if (m?.type === "fatal") this.fallback(init);
+      else if (m?.type === "details") {
+        const p = this.pendingDetails.get(m.id);
+        this.pendingDetails.delete(m.id);
+        p?.resolve(m.details);
+      }
     });
     w.addEventListener("error", () => {
       if (this.worker === w) this.fallback(init);
@@ -217,6 +244,9 @@ class Session {
     for (const cmd of this.queued) if (cmd.type === "retry") post(cmd);
     this.queued = [];
     this.transport = { send: post, terminate: () => w.terminate() };
+    const waiting = this.waitingDetails;
+    this.waitingDetails = [];
+    for (const d of waiting) this.sendDetails(d.request, d.resolve);
   }
 
   /** The worker could not start or died: run the same engine in-process. */
@@ -228,7 +258,51 @@ class Session {
     }
     this.transport = null;
     this.queued = [];
-    this.startInProcess(clientFromInit(init));
+    const client = clientFromInit(init);
+    this.startInProcess(client);
+    // The dead worker will not answer: run its requests here.
+    const rerun = [
+      ...[...this.pendingDetails.values()],
+      ...this.waitingDetails,
+    ];
+    this.pendingDetails.clear();
+    this.waitingDetails = [];
+    for (const d of rerun) this.runDetails(client, d.request, d.resolve);
+  }
+
+  private runDetails(
+    client: ServiceMapClient,
+    request: NodeDetailsRequest,
+    resolve: (d: NodeDetails) => void
+  ): void {
+    fetchNodeDetails(client, request, { nowMs: Date.now() }).then(resolve, () =>
+      resolve(NO_DETAILS)
+    );
+  }
+
+  private sendDetails(
+    request: NodeDetailsRequest,
+    resolve: (d: NodeDetails) => void
+  ): void {
+    const id = this.nextDetailsId++;
+    this.pendingDetails.set(id, { request, resolve });
+    const msg: MainToWorker = { type: "details", id, request };
+    this.worker?.postMessage(msg);
+  }
+
+  /** Extra numbers about one service node; never rejects. */
+  details(request: NodeDetailsRequest): Promise<NodeDetails> {
+    return new Promise((resolve) => {
+      if (this.disposed) {
+        resolve(NO_DETAILS);
+      } else if (this.localClient) {
+        this.runDetails(this.localClient, request, resolve);
+      } else if (this.worker && this.transport) {
+        this.sendDetails(request, resolve);
+      } else {
+        this.waitingDetails.push({ request, resolve });
+      }
+    });
   }
 
   private publish(s: ServiceMapSnapshot): void {
@@ -283,6 +357,10 @@ class Session {
     this.transport = null;
     this.worker = null;
     this.listeners.clear();
+    const open = [...this.pendingDetails.values(), ...this.waitingDetails];
+    this.pendingDetails.clear();
+    this.waitingDetails = [];
+    for (const d of open) d.resolve(NO_DETAILS);
   }
 }
 
@@ -407,6 +485,7 @@ export function acquire(opts: AcquireOptions): ServiceMapSessionHandle {
     subscribe: (l) => session.subscribe(l),
     getSnapshot: () => session.snapshot,
     retry: () => session.retry(),
+    details: (request) => session.details(request),
     transport: () => session.kind,
     layoutSlot: session.layoutSlot,
     release() {
@@ -446,6 +525,15 @@ export function peekLayoutSlot(opts: AcquireOptions): LayoutSlot | undefined {
 /** Retries a failed request of an existing session now. */
 export function retrySession(opts: AcquireOptions): void {
   lookup(opts)?.retry();
+}
+
+/** Extra numbers about one node from an existing session; null numbers when none. */
+export function detailsOf(
+  opts: AcquireOptions,
+  request: NodeDetailsRequest
+): Promise<NodeDetails> {
+  const s = lookup(opts);
+  return s ? s.details(request) : Promise.resolve(NO_DETAILS);
 }
 
 /** Test only: stops every session and clears every timer. */

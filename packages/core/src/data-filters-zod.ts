@@ -318,6 +318,12 @@ export type MetricsDataFilter = z.infer<typeof metricsDataFilterBaseSchema>;
 export const traceSummariesFilterSchema = z.object({
   serviceName: z.string().optional(),
   spanName: z.string().optional(),
+  statusCode: z
+    .string()
+    .optional()
+    .describe(
+      "Span-level filter: only traces that contain a span with this status code, matched together with the other span-level filters (serviceName, spanName, attributes) on the same span. Exact match on the stored value: Unset, Ok, Error."
+    ),
   timestampMin: nanosStringSchema.optional(),
   timestampMax: nanosStringSchema.optional(),
   durationMin: nanosStringSchema.optional(),

@@ -73,6 +73,53 @@ export interface ParsedSeed {
   clientNoPeer: number;
 }
 
+/**
+ * Health of a node from its latency series: `slow` when the recent average
+ * is well above the usual one, `failing` when at least 5 % and at least 3 of
+ * the recent calls error, `idle`
+ * when there were no recent calls, `ok` otherwise.
+ */
+export type NodeHealth = "ok" | "slow" | "failing" | "idle";
+
+/**
+ * What a node's latency measures:
+ * - `requests`: a service's incoming requests (its Server/Consumer spans)
+ * - `outgoing`: a service with no incoming spans, timed by the calls it makes
+ *   (its Client/Producer spans), e.g. a frontend or a job
+ * - `spans`: a service with neither, timed by all of its spans
+ * - `calls`: a database, queue or external API, timed by the calls services
+ *   make to it (how long callers wait for it)
+ */
+export type LatencyBasis = "requests" | "outgoing" | "spans" | "calls";
+
+/**
+ * Timing of one node over the window, from the 5-minute latency aggregates.
+ * A service is timed by its incoming requests (Server/Consumer spans, else
+ * its other spans); a database, queue or external API by the calls services
+ * make to it (Client/Producer spans).
+ */
+export interface NodeLatency {
+  /** What the figures measure. */
+  basis: LatencyBasis;
+  /** Average duration (ms) per 5-minute bucket, oldest first; null = no calls. */
+  points: (number | null)[];
+  /** Share of failed calls (0..1) per 5-minute bucket; null = no calls. */
+  errorRates: (number | null)[];
+  /** Average duration (ms) of the recent calls (the last two buckets). */
+  currentMs: number | null;
+  /** Median of the per-bucket averages before the recent buckets. */
+  usualMs: number | null;
+  /** Error rate of the recent calls (0..1). */
+  currentErrorRate: number;
+  /** Calls in the recent buckets. */
+  currentCalls: number;
+  /** Calls per second over the time the recent buckets cover (0 when none). */
+  currentCallsPerSec: number;
+  /** Failed calls in the recent buckets (whole number). */
+  currentErrors: number;
+  health: NodeHealth;
+}
+
 export interface SnapshotNode {
   id: string;
   label: string;
@@ -80,6 +127,8 @@ export interface SnapshotNode {
   spans: number;
   errorRate: number;
   active: boolean;
+  /** Null until the first latency aggregate answered for this node. */
+  latency: NodeLatency | null;
 }
 
 export interface SnapshotEdge {

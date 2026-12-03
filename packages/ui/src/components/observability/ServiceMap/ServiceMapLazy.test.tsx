@@ -11,7 +11,13 @@ import {
   vi,
 } from "vitest";
 import { createElement, type ReactNode } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { KopaiSDKProvider, type KopaiClient } from "@kopai/ui-core";
 import type { kopaiQuery } from "@kopai/core";
 import {
@@ -179,8 +185,8 @@ describe("<ServiceMap /> standalone", () => {
         ).not.toBeNull(),
       WAIT
     );
-    const canvas = document.querySelector<HTMLElement>(".sm-canvas")!;
-    expect(canvas.style.height).toBe("400px");
+    const body = document.querySelector<HTMLElement>(".sm-body")!;
+    expect(body.style.height).toBe("400px");
     expect(screen.getByRole("region", { name: "Service map" })).toBeTruthy();
   });
 
@@ -201,18 +207,60 @@ describe("<ServiceMap /> standalone", () => {
     expect(dashboard.getServices).not.toHaveBeenCalled();
   });
 
-  it("calls onServiceClick with the service name", async () => {
+  it("selecting a card opens its details without calling any handler", async () => {
     const onServiceClick = vi.fn();
-    const client = dashboardClient();
+    const onServiceLogsClick = vi.fn();
+    const onServiceMetricsClick = vi.fn();
     render(
       createElement(ServiceMap, {
-        client: client as unknown as KopaiClient,
+        client: dashboardClient() as unknown as KopaiClient,
         onServiceClick,
+        onServiceLogsClick,
+        onServiceMetricsClick,
       })
     );
-    const node = await screen.findByTestId("sm-node-checkout", {}, WAIT);
-    node.click();
-    expect(onServiceClick).toHaveBeenCalledWith("checkout");
+    fireEvent.click(await screen.findByTestId("sm-node-checkout", {}, WAIT));
+    const panel = await screen.findByTestId("sm-details-panel");
+    expect(panel.textContent).toContain("checkout");
+    expect(onServiceClick).not.toHaveBeenCalled();
+    expect(onServiceLogsClick).not.toHaveBeenCalled();
+    expect(onServiceMetricsClick).not.toHaveBeenCalled();
+  });
+
+  it("calls onServiceClick, onServiceLogsClick and onServiceMetricsClick with the service name from the details panel", async () => {
+    const onServiceClick = vi.fn();
+    const onServiceLogsClick = vi.fn();
+    const onServiceMetricsClick = vi.fn();
+    render(
+      createElement(ServiceMap, {
+        client: dashboardClient() as unknown as KopaiClient,
+        onServiceClick,
+        onServiceLogsClick,
+        onServiceMetricsClick,
+      })
+    );
+    fireEvent.click(await screen.findByTestId("sm-node-checkout", {}, WAIT));
+    const panel = within(await screen.findByTestId("sm-details-panel"));
+    fireEvent.click(panel.getByRole("button", { name: "Traces" }));
+    expect(onServiceClick).toHaveBeenCalledExactlyOnceWith("checkout");
+    fireEvent.click(panel.getByRole("button", { name: "Logs" }));
+    expect(onServiceLogsClick).toHaveBeenCalledExactlyOnceWith("checkout");
+    fireEvent.click(panel.getByRole("button", { name: "Metrics" }));
+    expect(onServiceMetricsClick).toHaveBeenCalledExactlyOnceWith("checkout");
+  });
+
+  it("shows no action button for a handler that is not given", async () => {
+    render(
+      createElement(ServiceMap, {
+        client: dashboardClient() as unknown as KopaiClient,
+        onServiceLogsClick: vi.fn(),
+      })
+    );
+    fireEvent.click(await screen.findByTestId("sm-node-checkout", {}, WAIT));
+    const panel = within(await screen.findByTestId("sm-details-panel"));
+    expect(panel.getByRole("button", { name: "Logs" })).toBeTruthy();
+    expect(panel.queryByRole("button", { name: "Traces" })).toBeNull();
+    expect(panel.queryByRole("button", { name: "Metrics" })).toBeNull();
   });
 
   it("lets two maps share one session without clashing ids", async () => {
@@ -238,7 +286,7 @@ describe("<ServiceMap /> standalone", () => {
     expect(new Set(ids).size).toBe(2);
     expect(ids.every((id) => id.startsWith("sm-"))).toBe(true);
     const heights = [
-      ...container.querySelectorAll<HTMLElement>(".sm-canvas"),
+      ...container.querySelectorAll<HTMLElement>(".sm-body"),
     ].map((c) => c.style.height);
     expect(heights).toEqual(["300px", "500px"]);
   });

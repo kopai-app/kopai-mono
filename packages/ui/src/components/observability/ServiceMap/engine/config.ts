@@ -42,6 +42,26 @@ export const FWD_MAX_PAGES = 20;
 export const VIRTUAL_PER_SOURCE = 20;
 /** Row limit of each seed aggregate; a full result means it was truncated. */
 export const SEED_LIMIT = 10_000;
+/** Latency aggregate refresh interval during the live phase. */
+export const LATENCY_REFRESH_MS = 60_000;
+/** Width of one latency bucket (epoch-aligned). */
+export const LATENCY_BUCKET_MS = 300_000;
+/** Recent error rate at or above which a node is `failing`. */
+export const FAILING_ERROR_RATE = 0.05;
+/**
+ * …and at least this many failed: 1 failure out of 2 calls is 50 %, but it
+ * is not enough to call a node failing.
+ */
+export const FAILING_MIN_ERRORS = 3;
+/**
+ * A card shows its error bar from this share of failed recent calls (and at
+ * least one failure): below it, errors are background noise on a busy node.
+ */
+export const ERROR_BAR_MIN_RATE = 0.01;
+/** Recent average must be at least this multiple of the usual one to be `slow`... */
+export const SLOW_RATIO = 1.5;
+/** ...and exceed it by at least this many ms. */
+export const SLOW_MIN_DELTA_MS = 25;
 /** Minutes in a bucket ring: the M window plus the current minute (A7). */
 export const RING_MINUTES = Math.floor(M_MS / 60_000) + 1;
 
@@ -63,6 +83,7 @@ export interface EngineConfig {
   probeReserve: number;
   fwdMaxPages: number;
   virtualPerSource: number;
+  latencyMs: number;
 }
 
 export const DEFAULT_CONFIG: Readonly<EngineConfig> = Object.freeze({
@@ -83,4 +104,5 @@ export const DEFAULT_CONFIG: Readonly<EngineConfig> = Object.freeze({
   probeReserve: PROBE_RESERVE,
   fwdMaxPages: FWD_MAX_PAGES,
   virtualPerSource: VIRTUAL_PER_SOURCE,
+  latencyMs: LATENCY_REFRESH_MS,
 });

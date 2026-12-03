@@ -1,3 +1,4 @@
+import type { NodeDetails, NodeDetailsRequest } from "../engine/details.js";
 import type { ServiceMapEngine } from "../engine/engine.js";
 import type { ServiceMapSnapshot } from "../engine/types.js";
 
@@ -17,12 +18,15 @@ export type EngineCommand =
 
 /** main → worker. `paused`: start the engine paused (no request leaves). */
 export type MainToWorker =
-  ({ type: "init"; paused?: boolean } & WorkerInit) | EngineCommand;
+  | ({ type: "init"; paused?: boolean } & WorkerInit)
+  | EngineCommand
+  | { type: "details"; id: number; request: NodeDetailsRequest };
 
 /** worker → main */
 export type WorkerToMain =
   | { type: "snapshot"; snapshot: ServiceMapSnapshot }
-  | { type: "fatal"; message: string };
+  | { type: "fatal"; message: string }
+  | { type: "details"; id: number; details: NodeDetails };
 
 /**
  * Applies a command to an engine. The worker shell and the in-process
@@ -55,5 +59,9 @@ export function isMainToWorker(m: unknown): m is MainToWorker {
   const t = (m as { type?: unknown }).type;
   if (t === "init")
     return typeof (m as { baseUrl?: unknown }).baseUrl === "string";
+  if (t === "details") {
+    const d = m as { id?: unknown; request?: { service?: unknown } | null };
+    return typeof d.id === "number" && typeof d.request?.service === "string";
+  }
   return t === "pause" || t === "resume" || t === "retry" || t === "stop";
 }

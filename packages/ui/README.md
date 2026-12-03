@@ -119,7 +119,11 @@ import { ServiceMap, KopaiSDKProvider } from "@kopai/ui";
 <ServiceMap baseUrl="https://kopai.example.com" token={token} />;
 ```
 
-Props: `client` (read in-process with this client), `baseUrl` / `headers` / `token` (read from a Web Worker), `height` (canvas height, default 640 px, or `"fill"` to fill the window), `onServiceClick`, `fallback`. Without `client` or `baseUrl` / `headers` / `token`, it uses the nearest `ServiceMapSourceProvider` source, then the `KopaiSDKProvider` client if there is one, else a worker on the page's origin. Maps with the same source share one scan.
+Props: `client` (read in-process with this client), `baseUrl` / `headers` / `token` (read from a Web Worker), `height` (canvas height, default 640 px, or `"fill"` to fill the window), `onServiceClick(service)`, `onServiceErrorsClick(service)`, `onServiceLogsClick(service)`, `onServiceMetricsClick(service)` and `fallback`.
+
+Clicking a card selects it and opens a details panel on the right: its recent numbers (requests per minute, average and 95th-percentile response time, share of failed calls), its error rate over the past 60 minutes, what it calls, what calls it, and its operations that fail. The four callbacks are the panel's buttons, and a button is shown only when its callback is given: "Traces" calls `onServiceClick`; when the node has failed calls the button reads "Failing traces" and calls `onServiceErrorsClick` instead (for a database, queue or external API it passes the service that calls it most); "Logs" calls `onServiceLogsClick` and "Metrics" calls `onServiceMetricsClick`, both for services only.
+
+The map has a dark and a light colour set and follows the nearest `.dark` / `.light` ancestor (dark when there is none). Its background is the host's `--background` token. Without `client` or `baseUrl` / `headers` / `token`, it uses the nearest `ServiceMapSourceProvider` source, then the `KopaiSDKProvider` client if there is one, else a worker on the page's origin. Maps with the same source share one scan.
 
 A client cannot cross to a worker, so a map that reads with a client (for example a dashboard tile, which gets the dashboard's client) runs the scan on the main thread. Wrap the dashboard in a `ServiceMapSourceProvider` to send its maps to the worker instead; `ObservabilityPage` does this, so its dashboard tiles share the Service map tab's worker session:
 

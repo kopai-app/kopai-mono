@@ -68,13 +68,23 @@ function demoClient(): ServiceMapClient & KopaiClient {
 function Standalone({ height }: { height: number }) {
   const [client] = useState(demoClient);
   const [clicked, setClicked] = useState<string | null>(null);
+  const click = (what: string) => (service: string) =>
+    setClicked(`${what} of ${service}`);
   return (
     <div className="max-w-5xl rounded-lg border border-border bg-card p-4">
       <h3 className="mb-1 text-base font-semibold">Service dependencies</h3>
       <p className="mb-3 text-sm text-muted-foreground">
-        {clicked ? `Clicked: ${clicked}` : "Click a service."}
+        {clicked
+          ? `Clicked: ${clicked}`
+          : "Click a service, then a button in its details."}
       </p>
-      <ServiceMap client={client} height={height} onServiceClick={setClicked} />
+      <ServiceMap
+        client={client}
+        height={height}
+        onServiceClick={click("Traces")}
+        onServiceLogsClick={click("Logs")}
+        onServiceMetricsClick={click("Metrics")}
+      />
     </div>
   );
 }
@@ -88,7 +98,11 @@ const meta: Meta<typeof Standalone> = {
 export default meta;
 type Story = StoryObj<typeof Standalone>;
 
-/** `<ServiceMap client={…} height={420} onServiceClick={…} />` in a card. */
+/**
+ * `<ServiceMap client={…} height={420} … />` in a card. Clicking a service
+ * opens its details; the Traces, Logs and Metrics buttons there call the
+ * `onServiceClick`, `onServiceLogsClick` and `onServiceMetricsClick` props.
+ */
 export const InACard: Story = {};
 
 const DASHBOARD_TREE: UITree = {
@@ -138,3 +152,15 @@ function DashboardDemo() {
   const [client] = useState(demoClient);
   return <DynamicDashboard kopaiClient={client} uiTree={DASHBOARD_TREE} />;
 }
+
+/**
+ * A card narrower than 760 px: the details panel of a clicked service lies
+ * over the map instead of squeezing it.
+ */
+export const InANarrowCard: Story = {
+  render: () => (
+    <div style={{ width: 640 }}>
+      <Standalone height={420} />
+    </div>
+  ),
+};
