@@ -352,10 +352,23 @@ export function createGraphState(opts: GraphStateOptions = {}): GraphState {
   };
 }
 
+/**
+ * One summary per series: a series is replaced, never changed, so a node
+ * keeps the same latency object from one snapshot to the next until new
+ * timing arrives. The view relies on that to leave an unchanged card alone.
+ */
+const summaries = new WeakMap<LatencySeries, NodeLatency>();
+
 function summarizeOrNull(
   series: LatencySeries | undefined
 ): NodeLatency | null {
-  return series ? summarizeLatency(series) : null;
+  if (!series) return null;
+  let summary = summaries.get(series);
+  if (!summary) {
+    summary = summarizeLatency(series);
+    summaries.set(series, summary);
+  }
+  return summary;
 }
 
 export function edgeId(source: string, target: string): string {

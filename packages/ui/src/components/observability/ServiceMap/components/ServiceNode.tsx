@@ -60,8 +60,6 @@ export interface ServiceNodeData extends Record<string, unknown> {
   /** Display name (service name, or "postgres · orders" for a virtual node). */
   label: string;
   kind: NodeKind;
-  spans: number;
-  errorRate: number;
   active: boolean;
   /** Recent timing; null until the first latency aggregate answers. */
   latency: NodeLatency | null;
@@ -70,8 +68,6 @@ export interface ServiceNodeData extends Record<string, unknown> {
   selected: boolean;
   /** Out of focus: not connected to the selected node, or filtered out. */
   dimmed: boolean;
-  /** In the "Not connected to the map yet" tray. */
-  inTray: boolean;
 }
 
 export type ServiceFlowNode = Node<ServiceNodeData, "service">;

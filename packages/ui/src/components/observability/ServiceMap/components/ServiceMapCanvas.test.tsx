@@ -28,6 +28,7 @@ import {
 import { initialViewport } from "../layout/viewport.js";
 import { installReactFlowJsdom } from "../test-utils/react-flow-jsdom.js";
 import { fixtureSnapshot } from "../test-utils/fixture-snapshot.js";
+import { cardText } from "./card-text.js";
 import { detectColorMode } from "./color-mode.js";
 import { isRoutedMapEdge } from "./MapEdge.js";
 import { ServiceMapView, useMapLayout } from "./ServiceMap.js";
@@ -46,6 +47,13 @@ import {
   type MapFilter,
   type ServiceMapCanvasProps,
 } from "./ServiceMapCanvas.js";
+
+// A card works out its text once per render: counting the calls counts the
+// card renders. The function itself is unchanged.
+vi.mock("./card-text.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./card-text.js")>();
+  return { ...real, cardText: vi.fn(real.cardText) };
+});
 
 /**
  * A ResizeObserver whose callbacks the test fires: React Flow's own
@@ -886,6 +894,84 @@ describe("selection", () => {
     fireEvent.change(input, { target: { value: "cart" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onSelect).toHaveBeenCalledWith("cart");
+  });
+});
+
+describe("re-rendering", () => {
+  const cardRenders = () => vi.mocked(cardText).mock.calls.length;
+  /** A snapshot as the worker sends it: a copy, no object the same. */
+  const copyOf = (s: ServiceMapSnapshot): ServiceMapSnapshot => ({
+    ...structuredClone(s),
+    seq: s.seq + 1,
+  });
+  const timed = () =>
+    fixtureSnapshot(fixtureFrames("shop20")[0]!, { latency: {} });
+
+  it("a new snapshot that says the same renders no card again", async () => {
+    const snapshot = timed();
+    const { container, rerender } = render(<Canvas snapshot={snapshot} />);
+    await wait(50);
+    const cards = container.querySelectorAll("[data-testid^='sm-node-']");
+    expect(cards.length).toBeGreaterThan(5);
+    const before = cardRenders();
+
+    rerender(<Canvas snapshot={copyOf(snapshot)} />);
+    await wait(50);
+    expect(cardRenders()).toBe(before);
+  });
+
+  it("a new snapshot renders only the card whose numbers changed", async () => {
+    const snapshot = timed();
+    const { container, rerender } = render(<Canvas snapshot={snapshot} />);
+    await wait(50);
+    const before = cardRenders();
+
+    const next = copyOf(snapshot);
+    const cart = next.nodes.find((n) => n.id === "cart")!;
+    cart.latency = {
+      ...cart.latency!,
+      currentMs: cart.latency!.currentMs! + 5,
+    };
+    rerender(<Canvas snapshot={next} />);
+    await wait(50);
+    expect(cardRenders()).toBe(before + 1);
+    expect(card(container, "cart")).toBeTruthy();
+  });
+
+  it("moving the selection renders only the cards whose look changed", async () => {
+    const snapshot = timed();
+    const onSelect = vi.fn();
+    const { container, rerender } = render(
+      <Canvas snapshot={snapshot} selectedId="catalog" onSelect={onSelect} />
+    );
+    await wait(50);
+    const look = () =>
+      new Map(
+        [
+          ...container.querySelectorAll<HTMLElement>(
+            "[data-testid^='sm-node-']"
+          ),
+        ].map((c) => [
+          c.getAttribute("data-testid")!,
+          `${c.getAttribute("data-selected")} ${c.classList.contains("sm-out-of-focus")}`,
+        ])
+      );
+    const was = look();
+    const before = cardRenders();
+
+    rerender(
+      <Canvas snapshot={snapshot} selectedId="cart" onSelect={onSelect} />
+    );
+    await wait(50);
+    const now = look();
+    const changed = [...now].filter(([id, v]) => was.get(id) !== v).length;
+    expect(changed).toBeGreaterThan(1);
+    expect(changed).toBeLessThan(now.size);
+    expect(cardRenders()).toBe(before + changed);
+
+    // The click still acts on the selection as it is now.
+    fireEvent.click(card(container, "cart"));
+    expect(onSelect).toHaveBeenLastCalledWith(null);
   });
 });
 

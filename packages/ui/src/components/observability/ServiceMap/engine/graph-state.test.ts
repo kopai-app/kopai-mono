@@ -401,6 +401,20 @@ describe("applyLatency", () => {
     expect(snap.nodes.map((n) => n.id)).toEqual(["a", "b"]);
   });
 
+  it("gives a node the same latency object until new timing arrives", () => {
+    const g = createGraphState();
+    g.addServices(["a"]);
+    g.applyLatency(new Map([["a", [slot(1, 10)]]]), NOW);
+    const first = g.buildSnapshot(NOW).nodes[0]?.latency;
+    expect(first).not.toBeNull();
+    // An unchanged card must not look changed to the view.
+    expect(g.buildSnapshot(NOW + 1000).nodes[0]?.latency).toBe(first);
+    g.applyLatency(new Map([["a", [slot(1, 10)]]]), NOW + 2000);
+    const second = g.buildSnapshot(NOW + 2000).nodes[0]?.latency;
+    expect(second).not.toBe(first);
+    expect(second).toEqual(first);
+  });
+
   it("replaces the previous series wholesale", () => {
     const g = createGraphState();
     g.addServices(["a", "b"]);

@@ -97,6 +97,7 @@ import {
   type ServiceNodeData,
 } from "./ServiceNode.js";
 import { TrayBandNode, type TrayBandFlowNode } from "./TrayBandNode.js";
+import { reuseEdge, reuseList, reuseNode } from "./reuse.js";
 import { TrayEdge } from "./TrayEdge.js";
 
 /** Arrowhead size (px at zoom 1; it scales with the zoom, not the line width). */
@@ -117,6 +118,52 @@ const selectZoomPercent = (s: ReactFlowState) =>
   Math.round(s.transform[2] * 100);
 
 type FlowNode = ServiceFlowNode | TrayBandFlowNode;
+
+/**
+ * A card's two connection points, the middle of its left and right side.
+ * Said up front, with the fixed size: React Flow keeps the node initialized
+ * when its object is rebuilt, instead of hiding it until measured.
+ */
+const CARD_HANDLES: NonNullable<ServiceFlowNode["handles"]> = [
+  {
+    type: "target",
+    position: Position.Left,
+    x: 0,
+    y: CARD_HEIGHT / 2 - 0.5,
+    width: 1,
+    height: 1,
+  },
+  {
+    type: "source",
+    position: Position.Right,
+    x: CARD_WIDTH - 1,
+    y: CARD_HEIGHT / 2 - 0.5,
+    width: 1,
+    height: 1,
+  },
+];
+/** The tray band has no handles; said up front for the same reason. */
+const NO_HANDLES: NonNullable<TrayBandFlowNode["handles"]> = [];
+
+/**
+ * `built`, with every item that did not change replaced by the object of
+ * the previous render (see `reuse.ts`), so React Flow renders only what
+ * changed.
+ */
+function useReused<T extends { id: string }>(
+  built: T[],
+  reuse: (prev: T, next: T) => T
+): T[] {
+  const prevRef = useRef<T[] | null>(null);
+  const out = useMemo(
+    () => reuseList(prevRef.current, built, reuse),
+    [built, reuse]
+  );
+  useEffect(() => {
+    prevRef.current = out;
+  }, [out]);
+  return out;
+}
 
 /** What the toolbar's filter keeps in focus. */
 export type MapFilter = "all" | "failing" | NodeKind;
@@ -523,7 +570,7 @@ function CanvasInner({
   );
   const hasSelection = selectedId !== null && !!focus && focus.has(selectedId);
 
-  const nodes = useMemo<FlowNode[]>(() => {
+  const builtNodes = useMemo<FlowNode[]>(() => {
     const out: FlowNode[] = [];
     const band = layout.tray.band;
     if (band) {
@@ -539,8 +586,7 @@ function CanvasInner({
         },
         width: band.width,
         height: band.height,
-        // No handles, said up front: React Flow keeps it initialized.
-        handles: [],
+        handles: NO_HANDLES,
         zIndex: -1,
         draggable: false,
         selectable: false,
@@ -555,42 +601,20 @@ function CanvasInner({
       const data: ServiceNodeData = {
         label: n.label,
         kind: n.kind,
-        spans: n.spans,
-        errorRate: n.errorRate,
         active: n.active,
         latency: n.latency ?? null,
         hub: n.id === snapshot.hub,
         selected: hasSelection && n.id === selectedId,
         dimmed: !!focus && !focus.has(n.id),
-        inTray: trayIds.has(n.id),
       };
       out.push({
         id: n.id,
         type: "service",
         position: p,
         data,
-        // Fixed size and handles: React Flow keeps the node initialized
-        // when this object is rebuilt, instead of hiding it until measured.
         width: w,
         height: h,
-        handles: [
-          {
-            type: "target",
-            position: Position.Left,
-            x: 0,
-            y: h / 2 - 0.5,
-            width: 1,
-            height: 1,
-          },
-          {
-            type: "source",
-            position: Position.Right,
-            x: w - 1,
-            y: h / 2 - 0.5,
-            width: 1,
-            height: 1,
-          },
-        ],
+        handles: CARD_HANDLES,
         draggable: false,
         selectable: false,
         connectable: false,
@@ -599,16 +623,8 @@ function CanvasInner({
       });
     }
     return out;
-  }, [
-    snapshot,
-    layout,
-    shown,
-    target,
-    selectedId,
-    hasSelection,
-    focus,
-    trayIds,
-  ]);
+  }, [snapshot, layout, shown, target, selectedId, hasSelection, focus]);
+  const nodes = useReused(builtNodes, reuseNode);
 
   const statusOf = useMemo(() => {
     const m = new Map<string, CardStatus>();
@@ -618,7 +634,7 @@ function CanvasInner({
 
   const zoomPercent = useStore(selectZoomPercent);
 
-  const edges = useMemo<Edge[]>(() => {
+  const builtEdges = useMemo<Edge[]>(() => {
     const shownEdges = renderableEdges(snapshot, target);
     const mapOnly = shownEdges.filter(
       (e) => !trayIds.has(e.source) && !trayIds.has(e.target)
@@ -685,6 +701,7 @@ function CanvasInner({
     trayIds,
     flowId,
   ]);
+  const edges = useReused(builtEdges, reuseEdge);
 
   const findItems = useMemo<FindItem[]>(
     () =>
@@ -721,11 +738,18 @@ function CanvasInner({
     [rf, onSelect]
   );
 
-  // A click (or Enter / Space) on the selected card deselects it.
-  const toggle = useCallback(
-    (id: string) => onSelect?.(id === selectedId ? null : id),
-    [onSelect, selectedId]
-  );
+  // A click (or Enter / Space) on the selected card deselects it. Every card
+  // gets `toggle` (through `NodeSelectContext` and React Flow's node click),
+  // so it must stay the same function when the selection changes: it reads
+  // the selection as it is at the click.
+  const selectionRef = useRef({ onSelect, selectedId });
+  useEffect(() => {
+    selectionRef.current = { onSelect, selectedId };
+  }, [onSelect, selectedId]);
+  const toggle = useCallback((id: string) => {
+    const now = selectionRef.current;
+    now.onSelect?.(id === now.selectedId ? null : id);
+  }, []);
   const onNodeClick = useCallback(
     (_: unknown, node: FlowNode) => {
       if (node.type === "service") toggle(node.id);
