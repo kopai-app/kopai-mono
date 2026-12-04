@@ -3,10 +3,13 @@
  * everything was accepted.
  *
  * The OTLP spec says a server that accepts the whole request leaves
- * partial_success unset. Datasources report "nothing rejected" as an empty
- * string, and "" is not a valid OTLP/JSON int64: strict clients (the PHP SDK)
- * fail the export on it. Empty and zero counts are dropped here.
+ * partial_success unset. A rejected count is kept only when it is a positive
+ * integer: anything else ("", "0") is not a rejection, and "" is not even a
+ * valid OTLP/JSON int64, so strict clients (the PHP SDK) fail the export on
+ * it. Empty messages are dropped too.
  */
+const POSITIVE_INT64 = /^[1-9]\d*$/;
+
 export function partialSuccess<T extends Record<string, string | undefined>>(
   fields: T
 ): Partial<T> | undefined {
@@ -14,8 +17,7 @@ export function partialSuccess<T extends Record<string, string | undefined>>(
     Object.entries(fields).filter(
       ([key, value]) =>
         value !== undefined &&
-        value !== "" &&
-        !(key.startsWith("rejected") && value === "0")
+        (key.startsWith("rejected") ? POSITIVE_INT64.test(value) : value !== "")
     )
   ) as Partial<T>;
   return Object.keys(kept).length > 0 ? kept : undefined;
