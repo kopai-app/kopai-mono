@@ -61,10 +61,8 @@ SERVICE_NAME = ENV['OTEL_SERVICE_NAME'] || 'my-service'
 TRACES_ENDPOINT = "#{OTEL_ENDPOINT}/v1/traces"
 
 # Create trace exporter with explicit endpoint
-# Use compression: 'none' if your backend doesn't support gzip
 trace_exporter = OpenTelemetry::Exporter::OTLP::Exporter.new(
-  endpoint: TRACES_ENDPOINT,
-  compression: 'none'  # or 'gzip' if supported
+  endpoint: TRACES_ENDPOINT
 )
 
 OpenTelemetry::SDK.configure do |c|
@@ -104,8 +102,7 @@ begin
 
   logs_processor = OpenTelemetry::SDK::Logs::Export::BatchLogRecordProcessor.new(
     OpenTelemetry::Exporter::OTLP::Logs::LogsExporter.new(
-      endpoint: logs_endpoint,
-      compression: 'none'  # or 'gzip' if supported
+      endpoint: logs_endpoint
     )
   )
   logger_provider.add_log_record_processor(logs_processor)
@@ -141,8 +138,7 @@ begin
 
   metrics_endpoint = "#{OTEL_ENDPOINT}/v1/metrics"
   metrics_exporter = OpenTelemetry::Exporter::OTLP::Metrics::MetricsExporter.new(
-    endpoint: metrics_endpoint,
-    compression: 'none'  # or 'gzip' if supported
+    endpoint: metrics_endpoint
   )
 
   meter_provider = OpenTelemetry::SDK::Metrics::MeterProvider.new(resource: resource)
@@ -167,7 +163,7 @@ end
 
 ## Important Notes
 
-1. **Compression**: Use `compression: 'none'` if your OTLP backend doesn't support gzip. The Ruby OTLP exporter uses gzip by default.
+1. **Compression**: Don't pass `compression:` to the exporters. Left unset, they read `OTEL_EXPORTER_OTLP_COMPRESSION`, so `export OTEL_EXPORTER_OTLP_COMPRESSION=gzip` compresses exports. Kopai accepts gzip.
 
 2. **Framework Integration**: Don't use `at_exit` handlers with Sinatra - they conflict with Sinatra's process management. The SDK handles cleanup automatically.
 
