@@ -76,18 +76,21 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 
 ## Compression
 
-Kopai accepts gzip-compressed OTLP. Every OpenTelemetry SDK sends uncompressed by
+Kopai accepts gzip-compressed OTLP. Most OpenTelemetry SDKs send uncompressed by
 default, and gzip makes exports several times smaller, which matters most on slow links
 to Kopai Cloud. `OTEL_EXPORTER_OTLP_COMPRESSION=gzip` turns it on, but not every setup
 reads it:
 
-| SDK                                                  | Action                                                                                                                                    |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| Node.js, Python, Go, Java, .NET, Ruby, Erlang/Elixir | None. The variable works                                                                                                                  |
-| Rust                                                 | Enable the `gzip-http` feature on `opentelemetry-otlp`. Without it the exporter fails to build when the variable is set                   |
-| PHP                                                  | A transport built with `PsrTransportFactory::create()` ignores the variable; pass `'gzip'` as its 4th argument                            |
-| C++                                                  | Works only if opentelemetry-cpp was built with `OTELCPP_WITH_OTLP_HTTP_COMPRESSION=ON`; otherwise it logs an error and sends uncompressed |
-| Browser                                              | Not available. Browser exporters have no environment and do not compress                                                                  |
+| SDK                             | Action                                                                                                                                                                          |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Node.js, Python, Go, Java, .NET | None. The variable works                                                                                                                                                        |
+| Next.js with `@vercel/otel`     | `@vercel/otel` ignores the variable. Use the manual SDK approach in `lang-nextjs.md` if you need gzip                                                                           |
+| Ruby                            | None. The variable works for traces; the logs and metrics exporters already default to gzip                                                                                     |
+| Erlang/Elixir                   | None for traces. The logs and metrics in `lang-erlang.md` are plain HTTP posts and stay uncompressed                                                                            |
+| Rust                            | Enable the `gzip-http` feature on `opentelemetry-otlp` (0.31 or later). Without it the exporter's `build()` returns an error and the app panics at startup                      |
+| PHP                             | `PsrTransportFactory::create()` ignores the variable. Pass `[]` (headers) and `'gzip'` as its 3rd and 4th arguments, as `lang-php.md` does                                      |
+| C++                             | Works only if opentelemetry-cpp was built with `OTELCPP_WITH_OTLP_HTTP_COMPRESSION=ON`. Otherwise the SDK logs an error on every export: `unset OTEL_EXPORTER_OTLP_COMPRESSION` |
+| Browser                         | Not available. Browser exporters have no environment and do not compress                                                                                                        |
 
 A compression option passed in code overrides the variable, so don't hard-code
 `compression: 'none'` (or `:none`).

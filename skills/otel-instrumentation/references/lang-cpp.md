@@ -43,6 +43,11 @@ std::string getServiceName() {
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP endpoint (e.g., `http://localhost:4318`) |
 | `OTEL_SERVICE_NAME` | Service name shown in observability backend |
 
+**Compression:** the exporters read `OTEL_EXPORTER_OTLP_COMPRESSION`, but gzip only works if
+opentelemetry-cpp was built with `OTELCPP_WITH_OTLP_HTTP_COMPRESSION=ON`. The vcpkg port and
+most distro packages are built without it. Then the SDK logs an error on every export and sends
+uncompressed, so `unset OTEL_EXPORTER_OTLP_COMPRESSION` unless your build has the flag.
+
 ## Resource Configuration
 
 ```cpp
