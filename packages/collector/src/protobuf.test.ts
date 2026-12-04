@@ -123,7 +123,7 @@ describe("collectorRoutes with protobuf", () => {
         new Uint8Array(response.rawPayload)
       );
 
-      expect(responseBody.partialSuccess?.rejectedSpans).toBe(0n);
+      expect(responseBody.partialSuccess).toBeUndefined();
 
       // Verify the datasource was called with converted data
       expect(writeTracesSpy).toHaveBeenCalledTimes(1);
@@ -311,7 +311,7 @@ describe("collectorRoutes with protobuf", () => {
         new Uint8Array(response.rawPayload)
       );
 
-      expect(responseBody.partialSuccess?.rejectedDataPoints).toBe(0n);
+      expect(responseBody.partialSuccess).toBeUndefined();
 
       // Verify the datasource was called
       expect(writeMetricsSpy).toHaveBeenCalledTimes(1);
@@ -721,7 +721,7 @@ describe("collectorRoutes with protobuf", () => {
         new Uint8Array(response.rawPayload)
       );
 
-      expect(responseBody.partialSuccess?.rejectedLogRecords).toBe(0n);
+      expect(responseBody.partialSuccess).toBeUndefined();
 
       // Verify the datasource was called
       expect(writeLogsSpy).toHaveBeenCalledTimes(1);
@@ -1371,12 +1371,7 @@ describe("collectorRoutes with protobuf", () => {
 
       expect(response.statusCode).toBe(200);
       expect(response.headers["content-type"]).toContain("application/json");
-      expect(response.json()).toEqual({
-        partialSuccess: {
-          rejectedSpans: undefined,
-          errorMessage: undefined,
-        },
-      });
+      expect(response.json()).toEqual({});
     });
   });
 });
