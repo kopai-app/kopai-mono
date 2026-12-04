@@ -62,7 +62,9 @@ $resource = ResourceInfoFactory::emptyResource()->merge(
 $transportFactory = PsrTransportFactory::discover();
 $traceTransport = $transportFactory->create(
     "$otelEndpoint/v1/traces",
-    ContentTypes::JSON
+    ContentTypes::JSON,
+    [],      // headers
+    'gzip'   // create() ignores OTEL_EXPORTER_OTLP_COMPRESSION
 );
 $spanExporter = new SpanExporter($traceTransport);
 
@@ -117,7 +119,9 @@ $serviceName = getenv('OTEL_SERVICE_NAME') ?: 'my-service';
 $transportFactory = PsrTransportFactory::discover();
 $logsTransport = $transportFactory->create(
     "$otelEndpoint/v1/logs",
-    ContentTypes::JSON
+    ContentTypes::JSON,
+    [],      // headers
+    'gzip'   // create() ignores OTEL_EXPORTER_OTLP_COMPRESSION
 );
 $logsExporter = new LogsExporter($logsTransport);
 
@@ -158,7 +162,9 @@ $serviceName = getenv('OTEL_SERVICE_NAME') ?: 'my-service';
 $transportFactory = PsrTransportFactory::discover();
 $metricsTransport = $transportFactory->create(
     "$otelEndpoint/v1/metrics",
-    ContentTypes::JSON
+    ContentTypes::JSON,
+    [],      // headers
+    'gzip'   // create() ignores OTEL_EXPORTER_OTLP_COMPRESSION
 );
 $metricExporter = new MetricExporter($metricsTransport);
 $metricReader = new ExportingReader($metricExporter);

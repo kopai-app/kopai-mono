@@ -45,8 +45,7 @@ config :opentelemetry,
   traces_exporter: :otlp
 
 config :opentelemetry_exporter,
-  otlp_protocol: :http_json,      # Use JSON format
-  otlp_compression: :none         # Required for some backends
+  otlp_protocol: :http_json       # Use JSON format
 ```
 
 **config/runtime.exs:**
@@ -214,7 +213,7 @@ end
 
 2. **HTTP JSON Protocol**: Use `otlp_protocol: :http_json` for JSON format export.
 
-3. **Compression**: Set `otlp_compression: :none` for compatibility with some backends.
+3. **Compression**: Don't set `otlp_compression` in config. Left unset, the exporter reads `OTEL_EXPORTER_OTLP_COMPRESSION`, so `export OTEL_EXPORTER_OTLP_COMPRESSION=gzip` compresses exports. Kopai accepts gzip.
 
 4. **Charlist Syntax (Elixir 1.18+)**: Use `~c""` sigil instead of single quotes for charlists.
 

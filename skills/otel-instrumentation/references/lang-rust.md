@@ -20,7 +20,7 @@ serde = { version = "*", features = ["derive"] }
 # OpenTelemetry SDK
 opentelemetry = "*"
 opentelemetry_sdk = { version = "*", features = ["rt-tokio"] }
-opentelemetry-otlp = { version = "*", features = ["http-proto", "http-json", "logs"] }
+opentelemetry-otlp = { version = "*", features = ["http-proto", "http-json", "logs", "gzip-http"] }  # gzip-http: needed for OTEL_EXPORTER_OTLP_COMPRESSION=gzip
 
 # Logging integration
 opentelemetry-appender-tracing = "*"
