@@ -2,6 +2,13 @@ name: Docker
 
 # Called by release.yml after @kopai/app is published to npm, so every image
 # version also exists on npm.
+#
+# It can also be run by hand, for a version that is on npm but has no image.
+# That happens when the publish step publishes @kopai/app and then fails on
+# another package: release.yml reads the app version only from a successful
+# publish step, so the docker job is skipped, and a re-run finds @kopai/app
+# already published and skips it again. A manual run builds the commit the
+# release tagged `@kopai/app@<version>`.
 on:
   workflow_call:
     inputs:
@@ -9,6 +16,16 @@ on:
         description: "@kopai/app version that was published to npm"
         required: true
         type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "@kopai/app version already on npm that has no image, e.g. 0.15.9"
+        required: true
+        type: string
+      latest:
+        description: "Also move the `latest` tag. Turn off for a version older than the newest release."
+        type: boolean
+        default: true
 
 env:
   REGISTRY: ghcr.io
@@ -22,7 +39,11 @@ jobs:
   build-and-push:
     runs-on: ubuntu-latest
     steps:
+      # A manual run builds the release tag, not the branch it was started
+      # from. Called from release.yml the ref is empty: the commit of the run.
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('@kopai/app@{0}', inputs.version) || '' }}
 
       - uses: docker/setup-buildx-action@v4
 
@@ -42,11 +63,14 @@ jobs:
         id: meta
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # In a manual run `latest` is a choice, and there is no `sha` tag:
+          # that tag names the commit of the run, which is not the commit of
+          # the release tag being built.
           tags: |
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ github.event_name != 'workflow_dispatch' || inputs.latest }}
             type=semver,pattern={{version}},value=${{ inputs.version }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }}
-            type=sha
+            type=sha,enable=${{ github.event_name != 'workflow_dispatch' }}
 
       - uses: docker/build-push-action@v7
         with:
