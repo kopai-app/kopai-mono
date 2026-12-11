@@ -1,5 +1,12 @@
 # @kopai/collector
 
+## 0.7.8
+
+### Patch Changes
+
+- Updated dependencies [708f2e1]
+  - @kopai/core@0.14.1
+
 ## 0.7.7
 
 ### Patch Changes

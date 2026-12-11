@@ -1,5 +1,17 @@
 # @kopai/app
 
+## 0.15.9
+
+### Patch Changes
+
+- Updated dependencies [708f2e1]
+  - @kopai/core@0.14.1
+  - @kopai/sqlite-datasource@0.15.2
+  - @kopai/api@0.10.2
+  - @kopai/collector@0.7.8
+  - @kopai/mcp@0.5.0
+  - @kopai/ui@0.17.2
+
 ## 0.15.8
 
 ### Patch Changes
