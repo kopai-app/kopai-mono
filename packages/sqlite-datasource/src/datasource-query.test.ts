@@ -1644,6 +1644,158 @@ describe("OptimizedDatasource.query (KopaiQuery)", () => {
   });
 
   // ============================================================
+  // MetricType is the pinned constant of a metric query (KOP-235)
+  // ============================================================
+  describe("metrics MetricType as a constant (KOP-235)", () => {
+    let testConnection: DatabaseSync;
+    let ds: OptimizedDatasource;
+    let readDs: datasource.ReadTelemetryDatasource;
+
+    beforeEach(async () => {
+      testConnection = initializeDatabase(":memory:");
+      ds = createOptimizedDatasource(testConnection);
+      readDs = ds;
+      const insertSum = createInsertSum(ds);
+      const insertGauge = createInsertGauge(ds);
+      await insertSum({
+        metricName: "b.requests",
+        timeUnixNano: "1000000000000000",
+        value: 1,
+      });
+      await insertSum({
+        metricName: "b.requests",
+        timeUnixNano: "2000000000000000",
+        value: 2,
+      });
+      await insertSum({
+        metricName: "a.bytes",
+        timeUnixNano: "3000000000000000",
+        value: 3,
+      });
+      await insertGauge({
+        metricName: "cpu.usage",
+        timeUnixNano: "1000000000000000",
+        value: 0.5,
+      });
+    });
+
+    afterEach(() => {
+      testConnection.close();
+    });
+
+    const pin = (type: "Sum" | "Gauge") =>
+      [{ column: "MetricType", op: "eq", value: type }] as const;
+
+    it.each([
+      { type: "Sum", counts: { "b.requests": 2, "a.bytes": 1 } },
+      { type: "Gauge", counts: { "cpu.usage": 1 } },
+    ] as const)(
+      "labels every $type row with the pinned type",
+      async ({ type, counts }) => {
+        const result = await readDs.query({
+          signal: "metrics",
+          mode: "aggregate",
+          measures: [{ op: "COUNT", as: "n" }],
+          dimensions: ["MetricName", "MetricType"],
+          filters: [...pin(type)],
+          timeDimension: WIDE_WINDOW,
+          output: { type: "summary" },
+        });
+
+        expect(result.data.every((r) => r.MetricType === type)).toBe(true);
+        const byName = Object.fromEntries(
+          result.data.map((r) => [r.MetricName, r.n])
+        );
+        expect(byName).toEqual(counts);
+      }
+    );
+
+    it("returns one row for MetricType alone", async () => {
+      const result = await readDs.query({
+        signal: "metrics",
+        mode: "aggregate",
+        measures: [{ op: "COUNT", as: "n" }],
+        dimensions: ["MetricType"],
+        filters: [...pin("Sum")],
+        timeDimension: WIDE_WINDOW,
+        output: { type: "summary" },
+      });
+
+      expect(result.data).toEqual([{ MetricType: "Sum", n: 3 }]);
+    });
+
+    it("returns no row when the window matches no data", async () => {
+      const result = await readDs.query({
+        signal: "metrics",
+        mode: "aggregate",
+        measures: [{ op: "COUNT", as: "n" }],
+        dimensions: ["MetricType"],
+        filters: [...pin("Sum")],
+        timeDimension: {
+          type: "absolute",
+          startTime: "2100-01-01T00:00:00.000Z",
+          endTime: "2100-01-02T00:00:00.000Z",
+        },
+        output: { type: "summary" },
+      });
+
+      expect(result.data).toEqual([]);
+    });
+
+    it("accepts an orderBy on MetricType and orders by MetricName", async () => {
+      const result = await readDs.query({
+        signal: "metrics",
+        mode: "aggregate",
+        measures: [{ op: "COUNT", as: "n" }],
+        dimensions: ["MetricName", "MetricType"],
+        filters: [...pin("Sum")],
+        orderBy: [
+          { type: "dimension", column: "MetricType", direction: "asc" },
+          { type: "dimension", column: "MetricName", direction: "asc" },
+        ],
+        timeDimension: WIDE_WINDOW,
+        output: { type: "summary" },
+      });
+
+      expect(result.data.map((r) => r.MetricName)).toEqual([
+        "a.bytes",
+        "b.requests",
+      ]);
+    });
+
+    it("accepts an orderBy on MetricType in a raw query", async () => {
+      const result = await readDs.query({
+        signal: "metrics",
+        mode: "raw",
+        dimensions: ["MetricName", "MetricType"],
+        filters: [...pin("Sum")],
+        orderBy: [
+          { type: "dimension", column: "MetricType", direction: "asc" },
+        ],
+        timeDimension: WIDE_WINDOW,
+      });
+
+      expect(result.data).toHaveLength(3);
+      expect(result.data.every((r) => r.MetricType === "Sum")).toBe(true);
+    });
+
+    it("rejects COUNT_DISTINCT on MetricType", async () => {
+      await expect(
+        readDs.query({
+          signal: "metrics",
+          mode: "aggregate",
+          measures: [
+            { op: "COUNT_DISTINCT", column: "MetricType", as: "types" },
+          ],
+          filters: [...pin("Sum")],
+          timeDimension: WIDE_WINDOW,
+          output: { type: "summary" },
+        })
+      ).rejects.toThrow(/COUNT_DISTINCT on MetricType/);
+    });
+  });
+
+  // ============================================================
   // Traces — aggregate mode (mirrors getTraceSummaries scalar fields)
   // services[] rollup not expressible; assert scalars only.
   // ============================================================

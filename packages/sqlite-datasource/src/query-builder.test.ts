@@ -831,3 +831,66 @@ describe("empty logical group fallback (sqlite)", () => {
     expect(sql).toContain("1=1");
   });
 });
+
+describe("MetricType as a synthetic column (sqlite) (KOP-235)", () => {
+  const window = {
+    type: "absolute" as const,
+    startTime: "2024-01-01T00:00:00.000Z",
+    endTime: "2024-01-02T00:00:00.000Z",
+  };
+  const sumAgg = (
+    overrides: Partial<kopaiQuery.MetricAggregateQuery> = {}
+  ): kopaiQuery.MetricAggregateQuery => ({
+    signal: "metrics",
+    mode: "aggregate",
+    measures: [{ op: "COUNT", as: "n" }],
+    dimensions: ["MetricName", "MetricType"],
+    filters: [{ column: "MetricType", op: "eq", value: "Sum" }],
+    timeDimension: window,
+    output: { type: "summary" },
+    ...overrides,
+  });
+  const sumRaw = (
+    overrides: Partial<kopaiQuery.MetricRawQuery> = {}
+  ): kopaiQuery.MetricRawQuery => ({
+    signal: "metrics",
+    mode: "raw",
+    filters: [{ column: "MetricType", op: "eq", value: "Sum" }],
+    timeDimension: window,
+    ...overrides,
+  });
+
+  it("selects and groups by the pinned type as a literal", () => {
+    const { sql } = buildKopaiSql(sumAgg());
+    expect(sql).toContain(`'Sum' AS "dim_1"`);
+    expect(sql).toMatch(/GROUP BY[^\n]*'Sum'/);
+    expect(sql).not.toContain(`"MetricType"`);
+  });
+
+  it("drops MetricType from ORDER BY in an aggregate and keeps MetricName", () => {
+    const { sql } = buildKopaiSql(
+      sumAgg({
+        orderBy: [
+          { type: "dimension", column: "MetricType", direction: "asc" },
+          { type: "dimension", column: "MetricName", direction: "desc" },
+        ],
+      })
+    );
+    const orderBy = sql.slice(sql.indexOf("ORDER BY"));
+    expect(orderBy).toContain(`"MetricName"`);
+    expect(orderBy).not.toContain("MetricType");
+  });
+
+  it("falls back to the default ordering when a raw query sorts only by MetricType", () => {
+    const withOrder = buildKopaiSql(
+      sumRaw({
+        orderBy: [
+          { type: "dimension", column: "MetricType", direction: "asc" },
+        ],
+      })
+    );
+    const without = buildKopaiSql(sumRaw());
+    expect(withOrder.sql).toBe(without.sql);
+    expect(withOrder.params).toEqual(without.params);
+  });
+});
