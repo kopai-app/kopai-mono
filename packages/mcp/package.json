@@ -34,7 +34,7 @@
     "test": "vitest run"
   },
   "peerDependencies": {
-    "@kopai/core": "^0.14.0",
+    "@kopai/core": "^0.14.1",
     "fastify": "^5.12.8",
     "zod": "^4.0.0"
   },

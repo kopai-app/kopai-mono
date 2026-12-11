@@ -1,5 +1,14 @@
 # @kopai/otel-testing-harness
 
+## 0.1.11
+
+### Patch Changes
+
+- Updated dependencies [708f2e1]
+  - @kopai/core@0.14.1
+  - @kopai/sqlite-datasource@0.15.2
+  - @kopai/collector@0.7.8
+
 ## 0.1.10
 
 ### Patch Changes

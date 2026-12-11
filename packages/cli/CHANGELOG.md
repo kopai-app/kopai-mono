@@ -1,5 +1,13 @@
 # @kopai/cli
 
+## 0.10.7
+
+### Patch Changes
+
+- Updated dependencies [708f2e1]
+  - @kopai/core@0.14.1
+  - @kopai/sdk@0.11.2
+
 ## 0.10.6
 
 ### Patch Changes
