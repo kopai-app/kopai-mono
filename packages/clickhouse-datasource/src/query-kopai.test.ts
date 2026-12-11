@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { kopaiQueryCompiler, type kopaiQuery } from "@kopai/core";
+import { kopaiQuery, kopaiQueryCompiler } from "@kopai/core";
 import { buildKopaiSql } from "./query-kopai.js";
 
 // ---------------------------------------------------------------------------
@@ -164,6 +164,165 @@ describe("compileFilter (clickhouse)", () => {
     );
     expect(notNullSql).toContain("notEmpty(`SpanName`)");
   });
+
+  // ClickHouse refuses empty()/notEmpty() on a DateTime64 or a number with
+  // ILLEGAL_TYPE_OF_ARGUMENT. These columns are never null, so the check is
+  // a constant.
+  it("emits a constant for isNull / isNotNull on a time or numeric column (KOP-235)", () => {
+    for (const column of ["Timestamp", "Duration"] as const) {
+      const { sql: nullSql } = buildKopaiSql(
+        baseTraceRaw([{ column, op: "isNull" }])
+      );
+      expect(nullSql).toContain(" AND 1=0");
+      expect(nullSql).not.toContain("empty(");
+      const { sql: notNullSql } = buildKopaiSql(
+        baseTraceRaw([{ column, op: "isNotNull" }])
+      );
+      expect(notNullSql).toContain(" AND 1=1");
+      expect(notNullSql).not.toContain("notEmpty(");
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Null checks: every structural column is placed (KOP-235)
+//
+// empty()/notEmpty() take a String or an Array. The builder keeps its own
+// list of the columns that are neither, and a column missing from it compiles
+// to SQL ClickHouse rejects. The lists below say how each column core exposes
+// should compile; a column added to core fails here until it is placed, and
+// datasource-query-six.test.ts runs the same checks against ClickHouse, which
+// is what tells a wrong placement from a right one.
+// ---------------------------------------------------------------------------
+
+const NULL_CHECK_PLACEMENT = {
+  traces: {
+    emptyCall: [
+      "SpanId",
+      "TraceId",
+      "ParentSpanId",
+      "SpanKind",
+      "SpanName",
+      "StatusCode",
+      "StatusMessage",
+      "TraceState",
+      "ScopeName",
+      "ScopeVersion",
+    ],
+    constant: ["Timestamp", "Duration"],
+  },
+  logs: {
+    emptyCall: [
+      "Body",
+      "EventName",
+      "SeverityText",
+      "SpanId",
+      "TraceId",
+      "ScopeName",
+      "ScopeVersion",
+      "ScopeSchemaUrl",
+      "ResourceSchemaUrl",
+    ],
+    constant: ["Timestamp", "SeverityNumber", "TraceFlags"],
+  },
+  metrics: {
+    emptyCall: [
+      "MetricName",
+      "MetricDescription",
+      "MetricUnit",
+      "ScopeName",
+      "ScopeVersion",
+      "ScopeSchemaUrl",
+      "ResourceSchemaUrl",
+      "BucketCounts",
+      "ExplicitBounds",
+      "PositiveBucketCounts",
+      "NegativeBucketCounts",
+      "ValueAtQuantiles.Quantile",
+      "ValueAtQuantiles.Value",
+    ],
+    constant: [
+      "TimeUnix",
+      "StartTimeUnix",
+      "Value",
+      "Count",
+      "Sum",
+      "Min",
+      "Max",
+      "AggregationTemporality",
+      "IsMonotonic",
+      "Flags",
+      "Scale",
+      "ZeroCount",
+      "PositiveOffset",
+      "NegativeOffset",
+    ],
+  },
+} as const;
+
+describe("null checks place every structural column (clickhouse, KOP-235)", () => {
+  const signals = ["traces", "logs", "metrics"] as const;
+
+  function nullCheckSql(
+    signal: (typeof signals)[number],
+    column: string,
+    op: "isNull" | "isNotNull"
+  ): string {
+    // MetricType is the table, not a column: the pin is stripped from WHERE.
+    const pin =
+      signal === "metrics"
+        ? [{ column: "MetricType", op: "eq", value: "Sum" }]
+        : [];
+    const q = kopaiQuery.KopaiQuery.parse({
+      signal,
+      mode: "raw",
+      timeDimension: { type: "relative", lookback: "1h" },
+      filters: [...pin, { column, op }],
+    });
+    return buildKopaiSql(q).sql;
+  }
+
+  it.each(signals)(
+    "%s: the lists cover core's structural columns",
+    (signal) => {
+      const placed = [
+        ...NULL_CHECK_PLACEMENT[signal].emptyCall,
+        ...NULL_CHECK_PLACEMENT[signal].constant,
+      ];
+      const expected = kopaiQueryCompiler
+        .allStructuralColumns(signal)
+        .filter((c) => c !== "MetricType");
+      expect([...placed].sort()).toEqual([...expected].sort());
+    }
+  );
+
+  it.each(signals)(
+    "%s: String and Array columns compile to empty()",
+    (signal) => {
+      for (const column of NULL_CHECK_PLACEMENT[signal].emptyCall) {
+        expect(nullCheckSql(signal, column, "isNull")).toContain(
+          `empty(\`${column}\`)`
+        );
+        expect(nullCheckSql(signal, column, "isNotNull")).toContain(
+          `notEmpty(\`${column}\`)`
+        );
+      }
+    }
+  );
+
+  it.each(signals)(
+    "%s: time, numeric and Bool columns compile to a constant",
+    (signal) => {
+      for (const column of NULL_CHECK_PLACEMENT[signal].constant) {
+        const nullSql = nullCheckSql(signal, column, "isNull");
+        expect(nullSql).toContain(" AND 1=0");
+        expect(nullSql).not.toContain("empty(");
+        const notNullSql = nullCheckSql(signal, column, "isNotNull");
+        expect(notNullSql).toContain(" AND 1=1");
+        expect(notNullSql).not.toContain("notEmpty(");
+      }
+    }
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -675,6 +834,124 @@ describe("ORDER BY tiebreaker (clickhouse)", () => {
 // validator rejects this case as ambiguous; the SQL builder duplicates the
 // check so direct callers (e.g. these tests) hit the same error class.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// MetricType outside the pinning filter (KOP-235)
+//
+// No metric table has a MetricType column: the table is the type. A MetricType
+// dimension used to be sent as a column and ClickHouse answered
+// UNKNOWN_IDENTIFIER. It reads as the pinned type instead.
+// ---------------------------------------------------------------------------
+
+describe("MetricType as a dimension or sort key (clickhouse, KOP-235)", () => {
+  const timeDimension = { type: "relative", lookback: "1h" } as const;
+  const pinSum = { column: "MetricType", op: "eq", value: "Sum" } as const;
+
+  it("selects and groups by the pinned type as a literal", () => {
+    const { sql } = buildKopaiSql({
+      signal: "metrics",
+      mode: "aggregate",
+      dimensions: ["MetricName", "MetricType"],
+      measures: [{ op: "COUNT", as: "n" }],
+      filters: [pinSum],
+      timeDimension,
+      output: { type: "summary" },
+    });
+    expect(sql).toContain("'Sum' AS `MetricType`");
+    expect(sql).toContain("GROUP BY `MetricName`, 'Sum'");
+    expect(sql).not.toContain("`MetricType` AS");
+    expect(sql).toContain("FROM otel_metrics_sum");
+  });
+
+  it("uses the type the filter pinned, whichever it is", () => {
+    const { sql } = buildKopaiSql({
+      signal: "metrics",
+      mode: "aggregate",
+      dimensions: ["MetricType"],
+      measures: [{ op: "COUNT", as: "n" }],
+      filters: [{ column: "MetricType", op: "in", values: ["Histogram"] }],
+      timeDimension,
+      output: { type: "timeSeries", granularity: "5m" },
+    });
+    expect(sql).toContain("'Histogram' AS `MetricType`");
+    expect(sql).toContain("FROM otel_metrics_histogram");
+  });
+
+  it("does the same on the staged path (INCREASE)", () => {
+    const { sql } = buildKopaiSql({
+      signal: "metrics",
+      mode: "aggregate",
+      dimensions: ["MetricName", "MetricType"],
+      measures: [{ op: "INCREASE", column: "Value", as: "inc" }],
+      filters: [pinSum, { column: "IsMonotonic", op: "eq", value: true }],
+      timeDimension,
+      output: { type: "summary" },
+    });
+    expect(sql).toContain("'Sum' AS `$d1`");
+    expect(sql).toContain("`$d1` AS `MetricType`");
+    // The row stage is the one that reads the table: the name must not
+    // reach it. Later stages know it only as a result key.
+    const rowStage = sql.slice(0, sql.indexOf("`$s` AS ("));
+    expect(rowStage).toContain("FROM otel_metrics_sum");
+    expect(rowStage).not.toContain("MetricType");
+  });
+
+  it("drops a MetricType sort key from an aggregate, keeping the others", () => {
+    const { sql } = buildKopaiSql({
+      signal: "metrics",
+      mode: "aggregate",
+      dimensions: ["MetricName", "MetricType"],
+      measures: [{ op: "COUNT", as: "n" }],
+      filters: [pinSum],
+      orderBy: [
+        { type: "dimension", column: "MetricType", direction: "asc" },
+        { type: "dimension", column: "MetricName", direction: "desc" },
+      ],
+      timeDimension,
+      output: { type: "summary" },
+    });
+    expect(sql).toContain("ORDER BY `MetricName` DESC");
+    expect(sql).not.toMatch(/ORDER BY[^\n]*MetricType/);
+  });
+
+  it("compiles a raw query sorted by MetricType as if it were not sorted", () => {
+    // An absolute window, so both statements carry the same time bounds.
+    const window = {
+      type: "absolute",
+      startTime: "2024-01-01T00:00:00.000Z",
+      endTime: "2024-01-02T00:00:00.000Z",
+    } as const;
+    const unsorted = buildKopaiSql({
+      signal: "metrics",
+      mode: "raw",
+      filters: [pinSum],
+      timeDimension: window,
+    });
+    const sorted = buildKopaiSql({
+      signal: "metrics",
+      mode: "raw",
+      filters: [pinSum],
+      timeDimension: window,
+      orderBy: [{ type: "dimension", column: "MetricType", direction: "asc" }],
+    });
+    expect(sorted.sql).toBe(unsorted.sql);
+    expect(sorted.sql).not.toContain("MetricType");
+  });
+
+  it("lets a cursor through when MetricType is the only sort key", () => {
+    // Without the drop this is "a non-time sort key" and the cursor check
+    // refuses it.
+    const { sql } = buildKopaiSql({
+      signal: "metrics",
+      mode: "raw",
+      filters: [pinSum],
+      timeDimension,
+      orderBy: [{ type: "dimension", column: "MetricType", direction: "desc" }],
+      cursor: "1704067200000000000:42",
+    });
+    expect(sql).toContain("ORDER BY TimeUnix DESC, _rowHash DESC");
+  });
+});
 
 describe("metric type placement (clickhouse)", () => {
   it("rejects MetricType inside an OR branch with KopaiQueryValidationError", () => {

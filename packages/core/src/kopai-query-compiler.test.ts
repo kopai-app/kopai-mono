@@ -6,6 +6,7 @@ import {
   compileTimeWindow,
   extractMetricType,
   findMetricTypePin,
+  orderByWithoutMetricType,
   parseKopaiQuery,
   validateKopaiQuery,
 } from "./kopai-query-compiler.js";
@@ -574,5 +575,129 @@ describe("parseKopaiQuery — branch dispatch, shared by the builder and the MCP
     expect(r.ok).toBe(false);
     if (r.ok) return;
     expect(r.issues[0]?.message).toMatch(/measure is not allowed/);
+  });
+});
+
+describe("MetricType is a constant within a metric query (KOP-235)", () => {
+  const sumPin = [{ column: "MetricType", op: "eq", value: "Sum" }];
+  const metricsAgg = (extra: object): KopaiQuery =>
+    asTestQuery({
+      signal: "metrics",
+      mode: "aggregate",
+      timeDimension: tdRelative,
+      output: { type: "summary" },
+      filters: sumPin,
+      ...extra,
+    });
+
+  it("rejects COUNT_DISTINCT on MetricType and names the pinned type", () => {
+    const q = metricsAgg({
+      measures: [{ op: "COUNT_DISTINCT", column: "MetricType", as: "types" }],
+    });
+    expect(() => validateKopaiQuery(q)).toThrow(KopaiQueryValidationError);
+    expect(() => validateKopaiQuery(q)).toThrow(/COUNT_DISTINCT on MetricType/);
+    expect(() => validateKopaiQuery(q)).toThrow(/"Sum"/);
+  });
+
+  it("rejects a numeric op on MetricType with the same message", () => {
+    const q = metricsAgg({
+      measures: [{ op: "SUM", column: "MetricType", as: "s" }],
+    });
+    expect(() => validateKopaiQuery(q)).toThrow(KopaiQueryValidationError);
+    expect(() => validateKopaiQuery(q)).toThrow(
+      /SUM on MetricType: a metric query reads exactly one MetricType/
+    );
+  });
+
+  it("accepts MetricType as a dimension", () => {
+    const q = metricsAgg({
+      measures: [{ op: "COUNT", as: "n" }],
+      dimensions: ["MetricName", "MetricType"],
+    });
+    expect(() => validateKopaiQuery(q)).not.toThrow();
+  });
+
+  it("accepts an orderBy on the MetricType dimension", () => {
+    const q = metricsAgg({
+      measures: [{ op: "COUNT", as: "n" }],
+      dimensions: ["MetricName", "MetricType"],
+      orderBy: [{ type: "dimension", column: "MetricType", direction: "asc" }],
+    });
+    expect(() => validateKopaiQuery(q)).not.toThrow();
+  });
+
+  it("accepts a raw metrics query ordered by MetricType", () => {
+    const q = asTestQuery({
+      signal: "metrics",
+      mode: "raw",
+      timeDimension: tdRelative,
+      filters: sumPin,
+      orderBy: [{ type: "dimension", column: "MetricType", direction: "asc" }],
+    });
+    expect(() => validateKopaiQuery(q)).not.toThrow();
+  });
+});
+
+describe("orderByWithoutMetricType (KOP-235)", () => {
+  type Item = {
+    type: "dimension" | "measure";
+    column?: string;
+    alias?: string;
+    direction: "asc" | "desc";
+  };
+  const metricTypeItem: Item = {
+    type: "dimension",
+    column: "MetricType",
+    direction: "asc",
+  };
+  const nameItem: Item = {
+    type: "dimension",
+    column: "MetricName",
+    direction: "desc",
+  };
+
+  it("returns undefined for undefined", () => {
+    expect(orderByWithoutMetricType("metrics", undefined)).toBeUndefined();
+  });
+
+  it("drops MetricType dimension items on metrics, keeping the rest in order", () => {
+    const measureItem: Item = {
+      type: "measure",
+      alias: "n",
+      direction: "desc",
+    };
+    expect(
+      orderByWithoutMetricType("metrics", [
+        nameItem,
+        metricTypeItem,
+        measureItem,
+      ])
+    ).toEqual([nameItem, measureItem]);
+  });
+
+  it("keeps a measure item whose alias is MetricType", () => {
+    const aliased: Item = {
+      type: "measure",
+      alias: "MetricType",
+      direction: "asc",
+    };
+    expect(orderByWithoutMetricType("metrics", [aliased])).toEqual([aliased]);
+  });
+
+  it("returns an empty array when only MetricType items are given", () => {
+    expect(orderByWithoutMetricType("metrics", [metricTypeItem])).toEqual([]);
+  });
+
+  it("returns a copy with all items for other signals", () => {
+    const input = [metricTypeItem, nameItem];
+    const out = orderByWithoutMetricType("traces", input);
+    expect(out).toEqual(input);
+    expect(out).not.toBe(input);
+  });
+
+  it("does not mutate the input array", () => {
+    const input = [metricTypeItem, nameItem];
+    orderByWithoutMetricType("metrics", input);
+    expect(input).toEqual([metricTypeItem, nameItem]);
   });
 });

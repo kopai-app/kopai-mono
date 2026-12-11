@@ -581,6 +581,22 @@ export function findMetricTypePin(
   return { kind: "none" };
 }
 
+// `orderBy` without its MetricType keys. Within a metric query MetricType is a
+// constant (the filter pins one type), so a sort on it changes nothing; and it
+// is not a stored column, so a backend that passed the key through would send
+// SQL the database rejects. Both backends drop it with this before they
+// compile ORDER BY. Other signals are returned as they are: their column
+// enums have no MetricType.
+export function orderByWithoutMetricType<
+  O extends { type: "dimension" | "measure"; column?: unknown },
+>(signal: Signal, orderBy: readonly O[] | undefined): O[] | undefined {
+  if (!orderBy) return undefined;
+  if (signal !== "metrics") return [...orderBy];
+  return orderBy.filter(
+    (o) => !(o.type === "dimension" && o.column === "MetricType")
+  );
+}
+
 // Returns the MetricType that a (validated) metric query is pinned to.
 // Throws if the query is non-metric or if no MetricType pin exists —
 // callers are expected to run validateKopaiQuery first, but this is
@@ -648,6 +664,24 @@ export function validateKopaiQuery(q: KopaiQuery): void {
     // Narrows the string into the typed union — throws a clear error if
     // the user passed an unrecognized type.
     const metricType = assertMetricType(pin.value);
+
+    // MetricType is not stored: each type has its own table, and the filter
+    // above pins one, so within a query it is a constant. A dimension can
+    // carry a constant (the backends write the pinned type into each row) and
+    // a sort on one changes nothing (orderByWithoutMetricType). A measure over
+    // it says nothing, and the backend would send SQL that names a column no
+    // metric table has: ClickHouse answers that with UNKNOWN_IDENTIFIER, which
+    // reaches the caller as a server error it cannot repair from.
+    if (q.mode === "aggregate") {
+      for (const m of q.measures) {
+        if ("column" in m && m.column === "MetricType") {
+          throw new KopaiQueryValidationError(
+            `${m.op} on MetricType: a metric query reads exactly one MetricType (here "${metricType}"), so the column is a constant and cannot be measured. ` +
+              `Add MetricType to dimensions to label each row with it, and run one query per MetricType to compare types.`
+          );
+        }
+      }
+    }
 
     // Ahead of the column-existence check below, so a counter op aimed at
     // the wrong column hears which column to read, not just that this one

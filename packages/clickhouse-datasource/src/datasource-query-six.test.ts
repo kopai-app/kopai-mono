@@ -16,9 +16,11 @@ import {
 } from "testcontainers";
 import { ClickHouseReadDatasource } from "./datasource.js";
 import { createOtelTables } from "./test/otel-ddl.js";
-import type {
-  denormalizedSignals,
-  kopaiQuery as kopaiQueryNs,
+import {
+  kopaiQuery,
+  kopaiQueryCompiler,
+  type denormalizedSignals,
+  type kopaiQuery as kopaiQueryNs,
 } from "@kopai/core";
 
 // ---------------------------------------------------------------------------
@@ -718,6 +720,308 @@ describe("ClickHouseReadDatasource.queryMetricsAggregate", () => {
       });
     }
     expect(true).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Query shapes ClickHouse used to reject (KOP-235)
+//
+// Both passed validation and compiled, and the SQL text looked fine in the
+// unit tests; only the database could say it was wrong. These run it.
+// ---------------------------------------------------------------------------
+const METRIC_TYPES = [
+  "Gauge",
+  "Sum",
+  "Histogram",
+  "ExponentialHistogram",
+  "Summary",
+] as const;
+
+describe("null checks on every structural column (KOP-235)", () => {
+  // empty()/notEmpty() fail with ILLEGAL_TYPE_OF_ARGUMENT on a DateTime64, a
+  // number or a Bool. The type check happens before any row is read, so an
+  // empty table is enough to catch a column compiled the wrong way.
+  async function runNullChecks(
+    signal: "traces" | "logs" | "metrics",
+    columns: readonly string[],
+    pin: readonly { column: string; op: string; value: string }[] = []
+  ) {
+    for (const column of columns) {
+      for (const op of ["isNull", "isNotNull"]) {
+        const q = kopaiQuery.KopaiQuery.parse({
+          signal,
+          mode: "raw",
+          timeDimension: relativeWindow(),
+          filters: [...pin, { column, op }],
+        });
+        await expect(
+          ds.query({ ...q, requestContext: requestContext() }),
+          `${signal} ${column} ${op}`
+        ).resolves.toBeDefined();
+      }
+    }
+  }
+
+  it("traces", async () => {
+    await runNullChecks(
+      "traces",
+      kopaiQueryCompiler.allStructuralColumns("traces")
+    );
+  });
+
+  it("logs", async () => {
+    await runNullChecks(
+      "logs",
+      kopaiQueryCompiler.allStructuralColumns("logs")
+    );
+  });
+
+  it.each(METRIC_TYPES)("metrics, %s", async (metricType) => {
+    const columns = [
+      ...kopaiQuery.METRIC_STRUCTURAL_COLUMNS_BY_TYPE[metricType],
+    ].filter((c) => c !== "MetricType");
+    await runNullChecks("metrics", columns, [
+      { column: "MetricType", op: "eq", value: metricType },
+    ]);
+  });
+
+  it("a time or numeric column is never null: isNotNull keeps every row, isNull none", async () => {
+    for (const column of ["Timestamp", "Duration"] as const) {
+      const notNull = await ds.queryTracesRaw({
+        signal: "traces",
+        mode: "raw",
+        filters: [{ column, op: "isNotNull" }],
+        timeDimension: relativeWindow(),
+        requestContext: requestContext(),
+      });
+      expect(notNull.data.length).toBe(3);
+      const isNull = await ds.queryTracesRaw({
+        signal: "traces",
+        mode: "raw",
+        filters: [{ column, op: "isNull" }],
+        timeDimension: relativeWindow(),
+        requestContext: requestContext(),
+      });
+      expect(isNull.data.length).toBe(0);
+    }
+  });
+
+  it("a String column still reads the empty string as null", async () => {
+    // Two of the three seeded spans have no StatusMessage.
+    const isNull = await ds.queryTracesRaw({
+      signal: "traces",
+      mode: "raw",
+      filters: [{ column: "StatusMessage", op: "isNull" }],
+      timeDimension: relativeWindow(),
+      requestContext: requestContext(),
+    });
+    expect(isNull.data.map((r) => r.SpanId).sort()).toEqual([
+      "span-001",
+      "span-002",
+    ]);
+    const notNull = await ds.queryTracesRaw({
+      signal: "traces",
+      mode: "raw",
+      filters: [{ column: "StatusMessage", op: "isNotNull" }],
+      timeDimension: relativeWindow(),
+      requestContext: requestContext(),
+    });
+    expect(notNull.data.map((r) => r.SpanId)).toEqual(["span-003"]);
+  });
+
+  it("an aggregate filtered on Timestamp isNotNull counts what the unfiltered one counts", async () => {
+    // The shape that failed in production: a redundant null check next to
+    // other filters.
+    const count = async (
+      filters: kopaiQueryNs.TraceAggregateQuery["filters"]
+    ) => {
+      const result = await ds.queryTracesAggregate({
+        signal: "traces",
+        mode: "aggregate",
+        measures: [{ op: "COUNT", as: "n" }],
+        filters,
+        timeDimension: relativeWindow(),
+        output: { type: "summary" },
+        requestContext: requestContext(),
+      });
+      return Number(result.data[0]?.n);
+    };
+    const service = {
+      column: "service.name",
+      op: "eq",
+      value: "user-service",
+    } as const;
+    expect(await count([service])).toBe(2);
+    expect(
+      await count([service, { column: "Timestamp", op: "isNotNull" }])
+    ).toBe(2);
+  });
+});
+
+describe("MetricType outside the pinning filter (KOP-235)", () => {
+  // No metric table has a MetricType column; ClickHouse answered a query that
+  // named one with UNKNOWN_IDENTIFIER.
+  it("labels each group with the pinned type (Sum)", async () => {
+    const result = await ds.queryMetricsAggregate({
+      signal: "metrics",
+      mode: "aggregate",
+      dimensions: ["MetricName", "MetricType"],
+      measures: [{ op: "COUNT", as: "n" }],
+      filters: [{ column: "MetricType", op: "eq", value: "Sum" }],
+      timeDimension: relativeWindow(),
+      output: { type: "summary" },
+      requestContext: requestContext(),
+    });
+    expect(result.data).toEqual([
+      { MetricName: "http.server.request.count", MetricType: "Sum", n: 1 },
+    ]);
+  });
+
+  it("labels each group with the pinned type (Gauge)", async () => {
+    const result = await ds.queryMetricsAggregate({
+      signal: "metrics",
+      mode: "aggregate",
+      dimensions: ["MetricName", "MetricType"],
+      measures: [{ op: "COUNT", as: "n" }],
+      filters: [{ column: "MetricType", op: "eq", value: "Gauge" }],
+      timeDimension: relativeWindow(),
+      output: { type: "summary" },
+      requestContext: requestContext(),
+    });
+    expect(result.data).toEqual([
+      { MetricName: "system.cpu.utilization", MetricType: "Gauge", n: 3 },
+    ]);
+  });
+
+  it.each(METRIC_TYPES)(
+    "groups by MetricType alone on the %s table: one group when rows match, none when the table is empty",
+    async (metricType) => {
+      const result = await ds.queryMetricsAggregate({
+        signal: "metrics",
+        mode: "aggregate",
+        dimensions: ["MetricType"],
+        measures: [{ op: "COUNT", as: "n" }],
+        filters: [{ column: "MetricType", op: "eq", value: metricType }],
+        timeDimension: relativeWindow(),
+        output: { type: "summary" },
+        requestContext: requestContext(),
+      });
+      // Only the Gauge and Sum tables are seeded. A constant key must not
+      // invent a group over no rows.
+      const expected: Record<string, kopaiQueryNs.KopaiAggregateRow[]> = {
+        Gauge: [{ MetricType: "Gauge", n: 3 }],
+        Sum: [{ MetricType: "Sum", n: 1 }],
+      };
+      expect(result.data).toEqual(expected[metricType] ?? []);
+    }
+  );
+
+  it("keeps the label in a time series", async () => {
+    const result = await ds.queryMetricsAggregate({
+      signal: "metrics",
+      mode: "aggregate",
+      dimensions: ["MetricType"],
+      measures: [{ op: "COUNT", as: "n" }],
+      filters: [{ column: "MetricType", op: "eq", value: "Gauge" }],
+      timeDimension: relativeWindow(),
+      output: { type: "timeSeries", granularity: "1h" },
+      requestContext: requestContext(),
+    });
+    expect(result.data.length).toBe(1);
+    const row = result.data[0];
+    assertDefined(row);
+    expect(row.MetricType).toBe("Gauge");
+    expect(Number(row.n)).toBe(3);
+    expect(row.bucket_start).toBeDefined();
+  });
+
+  it("accepts a sort on MetricType and applies the other keys", async () => {
+    const result = await ds.queryMetricsAggregate({
+      signal: "metrics",
+      mode: "aggregate",
+      dimensions: [{ container: "Attributes", key: "cpu" }, "MetricType"],
+      measures: [{ op: "MAX", column: "Value", as: "peak" }],
+      filters: [{ column: "MetricType", op: "eq", value: "Gauge" }],
+      orderBy: [
+        { type: "dimension", column: "MetricType", direction: "asc" },
+        {
+          type: "dimension",
+          column: { container: "Attributes", key: "cpu" },
+          direction: "desc",
+        },
+      ],
+      timeDimension: relativeWindow(),
+      output: { type: "summary" },
+      requestContext: requestContext(),
+    });
+    expect(result.data.map((r) => r["Attributes.cpu"])).toEqual([
+      "2",
+      "1",
+      "0",
+    ]);
+    expect(result.data.every((r) => r.MetricType === "Gauge")).toBe(true);
+  });
+
+  it("labels groups on the staged path (INCREASE)", async () => {
+    const result = await ds.queryMetricsAggregate({
+      signal: "metrics",
+      mode: "aggregate",
+      dimensions: ["MetricName", "MetricType"],
+      measures: [{ op: "INCREASE", column: "Value", as: "inc" }],
+      filters: [
+        { column: "MetricType", op: "eq", value: "Sum" },
+        { column: "IsMonotonic", op: "eq", value: true },
+      ],
+      timeDimension: relativeWindow(),
+      output: { type: "summary" },
+      requestContext: requestContext(),
+    });
+    expect(result.data.length).toBe(1);
+    const row = result.data[0];
+    assertDefined(row);
+    expect(row.MetricName).toBe("http.server.request.count");
+    expect(row.MetricType).toBe("Sum");
+  });
+
+  it("runs the staged path with a MetricType dimension on an empty table (HISTOGRAM_QUANTILE)", async () => {
+    const result = await ds.queryMetricsAggregate({
+      signal: "metrics",
+      mode: "aggregate",
+      dimensions: ["MetricType"],
+      measures: [{ op: "HISTOGRAM_QUANTILE", quantile: 0.95, as: "p95" }],
+      filters: [{ column: "MetricType", op: "eq", value: "Histogram" }],
+      timeDimension: relativeWindow(),
+      output: { type: "summary" },
+      requestContext: requestContext(),
+    });
+    expect(result.data).toEqual([]);
+  });
+
+  it("returns raw rows when the only sort key is MetricType", async () => {
+    const result = await ds.queryMetricsRaw({
+      signal: "metrics",
+      mode: "raw",
+      filters: [{ column: "MetricType", op: "eq", value: "Gauge" }],
+      orderBy: [{ type: "dimension", column: "MetricType", direction: "asc" }],
+      timeDimension: relativeWindow(),
+      requestContext: requestContext(),
+    });
+    expect(result.data.length).toBe(3);
+    expect(result.data.every((r) => r.MetricType === "Gauge")).toBe(true);
+  });
+
+  it("refuses a measure over MetricType before it reaches ClickHouse", async () => {
+    await expect(
+      ds.queryMetricsAggregate({
+        signal: "metrics",
+        mode: "aggregate",
+        measures: [{ op: "COUNT_DISTINCT", column: "MetricType", as: "types" }],
+        filters: [{ column: "MetricType", op: "eq", value: "Sum" }],
+        timeDimension: relativeWindow(),
+        output: { type: "summary" },
+        requestContext: requestContext(),
+      })
+    ).rejects.toThrow(kopaiQueryCompiler.KopaiQueryValidationError);
   });
 });
 

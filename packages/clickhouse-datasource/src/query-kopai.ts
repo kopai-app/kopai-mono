@@ -181,6 +181,32 @@ function resolveRefSql(signal: Signal, ref: ColumnRef): ResolvedRef {
   return { sql: `\`${ref}\``, projectionKey: ref, isString: false };
 }
 
+// A dimension, which for metrics can be MetricType. That is not a stored
+// column: each metric type has its own table, and the query's MetricType
+// filter picked this one, so as a dimension it reads as that constant and
+// each row says which type it describes. Raw rows carry the same field.
+// ClickHouse returns no row for a constant key over no rows, as it does for a
+// column (empty_result_for_aggregation_by_constant_keys_on_empty_set, on by
+// default), so the group count is the same as for any other dimension.
+function resolveDimensionSql(
+  signal: Signal,
+  ref: ColumnRef,
+  metricType: string | undefined
+): ResolvedRef {
+  if (
+    signal === "metrics" &&
+    ref === "MetricType" &&
+    metricType !== undefined
+  ) {
+    return {
+      sql: quoteLiteral(metricType),
+      projectionKey: "MetricType",
+      isString: true,
+    };
+  }
+  return resolveRefSql(signal, ref);
+}
+
 function quoteLiteral(s: string): string {
   // SQL string literal inside a Map[...] access. ClickHouse uses
   // backslash escapes for single-quote and backslash. Keys come from
@@ -297,12 +323,50 @@ function compileFilter(
     }
     case "isNull":
     case "isNotNull": {
-      // Map[] returns empty string when key missing; top-level CH otel cols
-      // are non-nullable Strings — empty()/notEmpty() works for both.
+      if (
+        typeof f.column === "string" &&
+        NEVER_NULL_SCALAR_COLUMNS[signal].has(f.column)
+      ) {
+        return f.op === "isNull" ? "1=0" : "1=1";
+      }
+      // Map[] returns an empty string when the key is missing, and the
+      // remaining top-level columns are non-nullable Strings and Arrays:
+      // "empty" is the nearest thing either has to null.
       return f.op === "isNull" ? `empty(${col.sql})` : `notEmpty(${col.sql})`;
     }
   }
 }
+
+// Top-level columns that hold a number, a Bool or a DateTime64. None is
+// Nullable, and ClickHouse's empty()/notEmpty() refuse these types with
+// ILLEGAL_TYPE_OF_ARGUMENT, so a null check on one is a constant, not a call:
+// isNotNull keeps every row and isNull keeps none, as on the SQLite backend.
+//
+// Hand-maintained, like NUMERIC_STRUCTURAL_COLUMNS in core, and wider than it:
+// this needs the time columns and AggregationTemporality too. A test in
+// query-kopai.test.ts places every structural column core exposes, and one in
+// datasource-query-six.test.ts runs a null check on each against ClickHouse,
+// so a column added to core cannot be left out of the right list.
+const NEVER_NULL_SCALAR_COLUMNS: Record<Signal, ReadonlySet<string>> = {
+  traces: new Set(["Timestamp", "Duration"]),
+  logs: new Set(["Timestamp", "SeverityNumber", "TraceFlags"]),
+  metrics: new Set([
+    "TimeUnix",
+    "StartTimeUnix",
+    "Value",
+    "Count",
+    "Sum",
+    "Min",
+    "Max",
+    "AggregationTemporality",
+    "IsMonotonic",
+    "Flags",
+    "Scale",
+    "ZeroCount",
+    "PositiveOffset",
+    "NegativeOffset",
+  ]),
+};
 
 function numericCast(col: ResolvedRef): string {
   if (col.isString) {
@@ -778,6 +842,11 @@ function buildMetricRaw(q: MetricRawQuery): {
       `Unknown metric type: ${metricType}`
     );
   }
+  // Every row of the table has the pinned type, so a sort on it is no sort.
+  const orderBy = kopaiQueryCompiler.orderByWithoutMetricType(
+    "metrics",
+    q.orderBy
+  );
   const typeSpecific = METRIC_TYPE_SPECIFIC_COLS[metricType] ?? [];
   const includeExemplars = metricType !== "Summary";
   const cols = [
@@ -796,11 +865,11 @@ function buildMetricRaw(q: MetricRawQuery): {
   if (filterSql) conds.push(filterSql);
 
   if (q.cursor) {
-    assertCursorCompatibleOrderBy("metrics", q.orderBy);
+    assertCursorCompatibleOrderBy("metrics", orderBy);
     const c = parseCursor(q.cursor, { requireUInt64Id: true });
     const tsParam = nextParam(ctx, nanosToDateTime64(c.ts), "curTs");
     const hashParam = nextParam(ctx, c.id, "curHash");
-    const sortDir = inferPrimaryDir(q.orderBy);
+    const sortDir = inferPrimaryDir(orderBy);
     if (sortDir === "desc") {
       conds.push(
         `(TimeUnix < {${tsParam}:DateTime64(9)} OR (TimeUnix = {${tsParam}:DateTime64(9)} AND sipHash64(TimeUnix, ServiceName, MetricName, toString(Attributes)) < {${hashParam}:UInt64}))`
@@ -812,11 +881,11 @@ function buildMetricRaw(q: MetricRawQuery): {
     }
   }
 
-  const orderInfo = compileOrderByRaw("metrics", q.orderBy, "TimeUnix");
+  const orderInfo = compileOrderByRaw("metrics", orderBy, "TimeUnix");
   const orderSql = ensureTiebreaker(
     orderInfo.sql,
     "_rowHash",
-    inferPrimaryDir(q.orderBy)
+    inferPrimaryDir(orderBy)
   );
 
   const limit = (q.limit ?? 100) + 1;
@@ -858,17 +927,25 @@ function buildLogAggregate(q: LogAggregateQuery): {
   });
 }
 
-function buildMetricAggregate(q: MetricAggregateQuery): {
+function buildMetricAggregate(query: MetricAggregateQuery): {
   sql: string;
   params: Record<string, unknown>;
 } {
-  const metricType = metricTypeFromQuery(q);
+  const metricType = metricTypeFromQuery(query);
   const table = METRIC_TABLE_BY_TYPE[metricType];
   if (!table) {
     throw new kopaiQueryCompiler.KopaiQueryValidationError(
       `Unknown metric type: ${metricType}`
     );
   }
+  // Every group has the pinned type, so a sort on it is no sort.
+  const q: MetricAggregateQuery = {
+    ...query,
+    orderBy: kopaiQueryCompiler.orderByWithoutMetricType(
+      "metrics",
+      query.orderBy
+    ),
+  };
   if (kopaiQueryCompiler.distributionMeasures(q).length > 0) {
     return buildStagedMetricAggregateSql(q, metricType, table);
   }
@@ -877,6 +954,7 @@ function buildMetricAggregate(q: MetricAggregateQuery): {
     table,
     q,
     stripFilters: true,
+    metricType,
   });
 }
 
@@ -972,7 +1050,7 @@ function buildStagedMetricAggregateSql(
 
   // Dimensions and bucket: group keys at every stage.
   const dims = (q.dimensions ?? []).map((d, i) => {
-    const r = resolveRefSql("metrics", toColumnRef(d));
+    const r = resolveDimensionSql("metrics", toColumnRef(d), metricType);
     return {
       name: internal(`d${String(i)}`),
       sql: r.sql,
@@ -1359,6 +1437,8 @@ function buildAggregateSql(args: {
   table: string;
   q: TraceAggregateQuery | LogAggregateQuery | MetricAggregateQuery;
   stripFilters?: boolean;
+  /** The pinned type of a metric query: the value of a MetricType dimension. */
+  metricType?: string;
 }): { sql: string; params: Record<string, unknown> } {
   const { signal, table, q } = args;
   const ctx = newParamCtx();
@@ -1386,7 +1466,7 @@ function buildAggregateSql(args: {
   const groupBySql: string[] = [];
   const selectDimSql: string[] = [];
   for (const d of dims) {
-    const r = resolveRefSql(signal, toColumnRef(d));
+    const r = resolveDimensionSql(signal, toColumnRef(d), args.metricType);
     const alias = escapeIdent(r.projectionKey);
     selectDimSql.push(`${r.sql} AS ${alias}`);
     groupBySql.push(r.sql);

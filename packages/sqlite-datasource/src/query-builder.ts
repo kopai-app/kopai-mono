@@ -190,6 +190,10 @@ function quoteIdent(col: string): string {
   return `"${col}"`;
 }
 
+function quoteStringLiteral(text: string): string {
+  return `'${text.replace(/'/g, "''")}'`;
+}
+
 function quoteAlias(alias: string): string {
   return `"${alias.replace(/"/g, '""')}"`;
 }
@@ -492,7 +496,9 @@ function compileRawSql(q: KopaiQuery & { mode: "raw" }): CompiledRaw {
   const wheres: SqlFragment[] = [buildTimeWhere(signal, win)];
   for (const f of filters) wheres.push(buildFilter(signal, f));
 
-  const order = q.orderBy;
+  // Every row of a metric table has the pinned type, so a sort on MetricType
+  // is no sort, and the table has no such column to name.
+  const order = kopaiQueryCompiler.orderByWithoutMetricType(signal, q.orderBy);
   const direction: "asc" | "desc" =
     order?.[0]?.direction ?? defaultRawDirection();
 
@@ -674,10 +680,11 @@ function compileAggregateSql(
   const filters: AnyFilterExpr[] = q.filters ?? [];
 
   let table: string;
+  let metricType: datasource.MetricType | null = null;
   if (signal === "traces") table = "otel_traces";
   else if (signal === "logs") table = "otel_logs";
   else {
-    const metricType = metricTypeFromQuery(q);
+    metricType = metricTypeFromQuery(q);
     table = METRIC_TABLE_BY_TYPE[metricType] ?? "";
     if (!table) {
       throw new kopaiQueryCompiler.KopaiQueryValidationError(
@@ -716,7 +723,14 @@ function compileAggregateSql(
   }
 
   for (const [i, d] of dimensions.entries()) {
-    const expr = columnSqlExpr(signal, d);
+    // MetricType is synthetic on metrics (see buildFilter): the table is the
+    // type. As a dimension it reads as the pinned type, so each row says which
+    // type it describes, as raw rows do. Grouping by the constant keeps the
+    // row count of any other dimension: no group when no row matched.
+    const expr: SqlFragment =
+      metricType !== null && d === "MetricType"
+        ? { sql: quoteStringLiteral(metricType), params: [] }
+        : columnSqlExpr(signal, d);
     const alias = `dim_${String(i)}`;
     const projectionKey = kopaiQueryCompiler.columnRefProjectionKey(d);
     dimSelectParts.push(`${expr.sql} AS ${quoteAlias(alias)}`);
@@ -818,9 +832,14 @@ function compileAggregateSql(
   // ORDER BY
   let orderSql = "";
   const orderParams: SqlParam[] = [];
-  if (q.orderBy && q.orderBy.length > 0) {
+  // Every group has the pinned type, so a sort on MetricType is no sort.
+  const orderBy = kopaiQueryCompiler.orderByWithoutMetricType(
+    signal,
+    q.orderBy
+  );
+  if (orderBy && orderBy.length > 0) {
     const parts: string[] = [];
-    for (const o of q.orderBy) {
+    for (const o of orderBy) {
       if (o.type === "measure") {
         parts.push(`${quoteAlias(o.alias)} ${o.direction.toUpperCase()}`);
       } else {
