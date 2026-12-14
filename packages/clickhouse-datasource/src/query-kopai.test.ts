@@ -1183,6 +1183,24 @@ describe("filters on typed columns (clickhouse, KOP-235)", () => {
       );
     });
 
+    it("binds inf and nan, which JSON has no number for, as Float64", () => {
+      for (const [value, bound] of [
+        ["inf", Infinity],
+        ["-Infinity", -Infinity],
+        ["1e999", Infinity],
+      ] as const) {
+        const { sql, params } = buildKopaiSql(
+          baseTraceRaw([{ column: "Duration", op: "eq", value }])
+        );
+        expect(sql, value).toMatch(/`Duration` = \{n_\d+:Float64\}/);
+        expect(Object.values(params), value).toContain(bound);
+      }
+      const { params } = buildKopaiSql(
+        baseTraceRaw([{ column: "Duration", op: "neq", value: "NaN" }])
+      );
+      expect(Object.values(params).some((p) => Number.isNaN(p))).toBe(true);
+    });
+
     it("refuses a string that spells no number when the validator was skipped", () => {
       expect(() =>
         buildKopaiSql(
@@ -1277,18 +1295,80 @@ describe("filters on typed columns (clickhouse, KOP-235)", () => {
   });
 
   describe("service.name, the attribute a top-level column holds", () => {
-    it("compares a boolean as text and a number through toFloat64OrNull", () => {
+    it("equals a boolean or a number as text, and ranges through toFloat64OrNull", () => {
+      // `ServiceName = {:Bool}` and `ServiceName > {:Float64}` have no
+      // common type in ClickHouse (code 386).
       const { sql, params } = buildKopaiSql(
         baseTraceRaw([
           { column: "service.name", op: "eq", value: true },
+          { column: "service.name", op: "neq", value: 5 },
           { column: "service.name", op: "gt", value: 5 },
         ])
       );
       expect(sql).toMatch(/`ServiceName` = \{b_\d+:String\}/);
+      expect(sql).toMatch(/`ServiceName` <> \{s_\d+:String\}/);
       expect(sql).toMatch(
         /toFloat64OrNull\(`ServiceName`\) > \{n_\d+:Float64\}/
       );
-      expect(Object.values(params)).toContain("true");
+      expect(Object.values(params)).toEqual(
+        expect.arrayContaining(["true", "5", 5])
+      );
+    });
+
+    it("keeps in / notIn with numbers on the column itself", () => {
+      // Cast first, a name that is not a number would be NULL and drop out
+      // of `notIn [5]`, which has always kept it.
+      const { sql } = buildKopaiSql(
+        baseTraceRaw([{ column: "service.name", op: "notIn", values: [5] }])
+      );
+      expect(sql).toMatch(/`ServiceName` NOT IN \{nin_\d+:Array\(Float64\)\}/);
+      expect(sql).not.toContain("toFloat64OrNull(`ServiceName`)");
+    });
+
+    it("orders it as text for MIN and MAX, and reads a number where a measure computes", () => {
+      const { sql } = buildKopaiSql({
+        signal: "traces",
+        mode: "aggregate",
+        measures: [
+          { op: "MIN", column: "service.name", as: "lo" },
+          { op: "MAX", column: "service.name", as: "hi" },
+          { op: "SUM", column: "service.name", as: "total" },
+          { op: "RATE_MAX", column: "service.name", as: "rate" },
+          { op: "P95", column: "service.name", as: "p" },
+        ],
+        timeDimension,
+        output: { type: "summary" },
+      });
+      expect(sql).toContain("min(`ServiceName`) AS `lo`");
+      expect(sql).toContain("max(`ServiceName`) AS `hi`");
+      // sum() of a String is an error (code 43); of the cast, a null.
+      expect(sql).toContain("sum(toFloat64OrNull(`ServiceName`)) AS `total`");
+      expect(sql).toMatch(
+        /\(max\(toFloat64OrNull\(`ServiceName`\)\) \/ \d+\) AS `rate`/
+      );
+      expect(sql).toMatch(
+        /quantileDeterministic\(0\.95\)\(toFloat64OrNull\(`ServiceName`\), /
+      );
+    });
+
+    it("does the same next to a counter measure, where rows are staged", () => {
+      const staged = (op: "MAX" | "SUM") =>
+        buildKopaiSql({
+          signal: "metrics",
+          mode: "aggregate",
+          measures: [
+            { op: "INCREASE", column: "Value", as: "inc" },
+            { op, column: "service.name", as: "m" },
+          ],
+          filters: [
+            { column: "MetricType", op: "eq", value: "Sum" },
+            { column: "IsMonotonic", op: "eq", value: true },
+          ],
+          timeDimension,
+          output: { type: "summary" },
+        }).sql;
+      expect(staged("MAX")).not.toContain("toFloat64OrNull(`ServiceName`)");
+      expect(staged("SUM")).toContain("toFloat64OrNull(`ServiceName`)");
     });
 
     it("still reads the column itself for text, and counts it as before", () => {

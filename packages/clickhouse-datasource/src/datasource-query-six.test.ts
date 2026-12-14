@@ -1065,6 +1065,17 @@ describe("every filter shape on every structural column (KOP-235)", () => {
     "kop",
     "",
     "true",
+    "inf",
+    "-inf",
+    "nan",
+    "1e999",
+    "[]",
+    "[10,50,100]",
+    "[19, 29, 10, 4]",
+    "[0.5,0.99]",
+    "[1.5",
+    "18446744073709551616",
+    1704067201000000,
     "2024-01-01T00:00:01Z",
     "2024-01-01 00:00:01",
     "1704067201000000000",
@@ -1221,7 +1232,9 @@ describe("filter values are read for the column they are compared to (KOP-235)",
       ])
     ).toEqual(["span-001", "span-003"]);
     expect(
-      await spans([{ column: "Timestamp", op: "notIn", values: [SPAN_1_NS] }])
+      await spans([
+        { column: "Timestamp", op: "notIn", values: [String(SPAN_1_NS)] },
+      ])
     ).toEqual(["span-002", "span-003"]);
   });
 
@@ -1277,17 +1290,84 @@ describe("filter values are read for the column they are compared to (KOP-235)",
     ).toEqual(["span-001", "span-002", "span-003"]);
   });
 
-  it("service.name is an attribute's text even though a column holds it", async () => {
+  it("service.name takes a boolean or a number, though a text column holds it", async () => {
     // The String column against a Bool or a Float64 had no common type (386).
+    const all = ["span-001", "span-002", "span-003"];
     expect(
       await spans([{ column: "service.name", op: "eq", value: true }])
     ).toEqual([]);
+    expect(
+      await spans([{ column: "service.name", op: "neq", value: true }])
+    ).toEqual(all);
+    expect(
+      await spans([{ column: "service.name", op: "eq", value: 5 }])
+    ).toEqual([]);
+    expect(
+      await spans([{ column: "service.name", op: "neq", value: 5 }])
+    ).toEqual(all);
     expect(
       await spans([{ column: "service.name", op: "gt", value: 5 }])
     ).toEqual([]);
     expect(
       await spans([{ column: "service.name", op: "eq", value: "user-service" }])
     ).toEqual(["span-001", "span-002"]);
+  });
+
+  it("service.name keeps what it did as a text column", async () => {
+    // No service is named 5: notIn keeps every row, as it always has.
+    expect(
+      await spans([{ column: "service.name", op: "notIn", values: [5] }])
+    ).toEqual(["span-001", "span-002", "span-003"]);
+    expect(
+      await spans([{ column: "service.name", op: "in", values: [5] }])
+    ).toEqual([]);
+    const result = await ds.queryTracesAggregate({
+      signal: "traces",
+      mode: "aggregate",
+      measures: [
+        { op: "MIN", column: "service.name", as: "lo" },
+        { op: "MAX", column: "service.name", as: "hi" },
+        { op: "SUM", column: "service.name", as: "total" },
+        { op: "COUNT_DISTINCT", column: "service.name", as: "services" },
+      ],
+      timeDimension: relativeWindow(),
+      output: { type: "summary" },
+      requestContext: requestContext(),
+    });
+    expect(result.data[0]?.lo).toBe("order-service");
+    expect(result.data[0]?.hi).toBe("user-service");
+    // sum() of a String was an error (code 43); it is the null any other
+    // attribute that is not a number gives.
+    expect(result.data[0]?.total).toBeNull();
+    expect(Number(result.data[0]?.services)).toBe(2);
+  });
+
+  it("a numeric column takes inf and nan, which JSON has no number for", async () => {
+    expect(
+      await spans([{ column: "Duration", op: "eq", value: "inf" }])
+    ).toEqual([]);
+    expect(
+      await spans([{ column: "Duration", op: "neq", value: "-inf" }])
+    ).toEqual(["span-001", "span-002", "span-003"]);
+    expect(
+      await spans([{ column: "Duration", op: "lt", value: 1e30 }])
+    ).toEqual(["span-001", "span-002", "span-003"]);
+    expect(
+      await spans([
+        { column: "Duration", op: "in", values: ["nan", "5000000"] },
+      ])
+    ).toEqual(["span-001"]);
+  });
+
+  it("refuses a time value in microseconds, and a number on an exact time match", async () => {
+    await expect(
+      spans([{ column: "Timestamp", op: "gte", value: 1704067201000000 }])
+    ).rejects.toThrow(/looks like seconds, milliseconds or microseconds/);
+    await expect(
+      spans([{ column: "Timestamp", op: "eq", value: SPAN_1_NS }])
+    ).rejects.toThrow(
+      /matches it to the nanosecond.*Pass the digits as a string/
+    );
   });
 
   const sumPoints = async (

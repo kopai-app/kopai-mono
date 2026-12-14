@@ -155,26 +155,28 @@ describe("OptimizedDatasource.query (KopaiQuery)", () => {
     });
 
     it("filters by SpanName + time-range (number filter)", async () => {
+      // Nanoseconds of a real date: a time filter refuses a number small
+      // enough to be seconds, milliseconds or microseconds.
       await insertSpan({
         traceId: "t1",
         spanId: "s1",
         spanName: "GET /api",
-        startTimeNanos: "1000000000000000",
-        endTimeNanos: "1001000000000000",
+        startTimeNanos: "1700000000000000000",
+        endTimeNanos: "1700000001000000000",
       });
       await insertSpan({
         traceId: "t2",
         spanId: "s2",
         spanName: "POST /api",
-        startTimeNanos: "2000000000000000",
-        endTimeNanos: "2001000000000000",
+        startTimeNanos: "1700000002000000000",
+        endTimeNanos: "1700000003000000000",
       });
       await insertSpan({
         traceId: "t3",
         spanId: "s3",
         spanName: "GET /api",
-        startTimeNanos: "3000000000000000",
-        endTimeNanos: "3001000000000000",
+        startTimeNanos: "1700000004000000000",
+        endTimeNanos: "1700000005000000000",
       });
 
       const result = await readDs.query({
@@ -183,7 +185,7 @@ describe("OptimizedDatasource.query (KopaiQuery)", () => {
         dimensions: ["TraceId", "SpanId", "SpanName", "Timestamp"],
         filters: [
           { column: "SpanName", op: "eq", value: "GET /api" },
-          { column: "Timestamp", op: "lte", value: 1500000000000000 },
+          { column: "Timestamp", op: "lte", value: 1700000001000000000 },
         ],
         timeDimension: WIDE_WINDOW,
       });
@@ -1918,7 +1920,30 @@ describe("OptimizedDatasource.query (KopaiQuery)", () => {
     it("refuses epoch seconds on a time column and says which unit it wants", async () => {
       await expect(
         spans([{ column: "Timestamp", op: "gte", value: 1704067202 }])
-      ).rejects.toThrow(/looks like seconds or milliseconds/);
+      ).rejects.toThrow(/looks like seconds, milliseconds or microseconds/);
+      await expect(
+        spans([{ column: "Timestamp", op: "gte", value: 1704067202000000 }])
+      ).rejects.toThrow(/looks like seconds, milliseconds or microseconds/);
+    });
+
+    it("refuses a number on an exact time match: it cannot carry nanoseconds", async () => {
+      await expect(
+        spans([{ column: "Timestamp", op: "eq", value: Number(T2) }])
+      ).rejects.toThrow(
+        /matches it to the nanosecond.*Pass the digits as a string/
+      );
+    });
+
+    it("a numeric column takes inf and nan, which JSON has no number for", async () => {
+      expect(
+        await spans([{ column: "Duration", op: "eq", value: "inf" }])
+      ).toEqual([]);
+      expect(
+        await spans([{ column: "Duration", op: "neq", value: "-inf" }])
+      ).toEqual(["s1", "s2", "s3"]);
+      expect(
+        await spans([{ column: "Duration", op: "eq", value: "nan" }])
+      ).toEqual([]);
     });
 
     it("a numeric column takes a string that spells a number", async () => {
@@ -1976,21 +2001,35 @@ describe("OptimizedDatasource.query (KopaiQuery)", () => {
       ).toEqual(["requests"]);
     });
 
-    it("refuses a boolean on a text column and a comparison on a list column", async () => {
+    it("refuses a boolean on a text column and a single value on a list column", async () => {
       await expect(
         spans([{ column: "SpanName", op: "eq", value: true }])
       ).rejects.toThrow(/"SpanName" holds text/);
-      await expect(
+      const histograms = (
+        filter: NonNullable<kopaiQueryNs.MetricRawQuery["filters"]>[number]
+      ) =>
         readDs.query({
           signal: "metrics",
           mode: "raw",
           filters: [
             { column: "MetricType", op: "eq", value: "Histogram" },
-            { column: "BucketCounts", op: "eq", value: "[1]" },
+            filter,
           ],
           timeDimension: WIDE_WINDOW,
-        })
+        });
+      await expect(
+        histograms({ column: "BucketCounts", op: "contains", value: "1" })
       ).rejects.toThrow(/"BucketCounts" holds a list of values/);
+      await expect(
+        histograms({ column: "BucketCounts", op: "eq", value: "kop" })
+      ).rejects.toThrow(/"BucketCounts" holds a list of whole numbers/);
+      // The whole list, as text, is compared as before.
+      const answered = await histograms({
+        column: "BucketCounts",
+        op: "eq",
+        value: "[1]",
+      });
+      expect(answered.data).toEqual([]);
     });
 
     it("refuses a measure alias that is also a dimension", async () => {

@@ -902,11 +902,20 @@ export function structuralColumnKind(
 const NUMERIC_TEXT = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const INTEGER_TEXT = /^[+-]?\d+$/;
 
-/** The number a string spells ("17", "-1.5", "1e3"), or undefined. */
+const NON_FINITE_TEXT = /^(?:([+-]?)(?:inf|infinity)|[+-]?nan)$/i;
+
+/**
+ * The number a string spells ("17", "-1.5", "1e3"), or undefined. "inf",
+ * "-inf" and "nan" (in any case, "infinity" too) are the only way a JSON
+ * request can name those values, so they count; a number too large for a
+ * double reads as an infinity, as the databases read it.
+ */
 export function parseNumericText(value: string): number | undefined {
-  if (!NUMERIC_TEXT.test(value)) return undefined;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : undefined;
+  if (NUMERIC_TEXT.test(value)) return Number(value);
+  const nonFinite = NON_FINITE_TEXT.exec(value);
+  if (nonFinite === null) return undefined;
+  if (nonFinite[1] === undefined) return Number.NaN;
+  return nonFinite[1] === "-" ? -Infinity : Infinity;
 }
 
 /**
@@ -927,13 +936,50 @@ export function parseBooleanText(value: string): boolean | undefined {
   return undefined;
 }
 
+// What a list column holds. A filter compares one whole: eq or neq against a
+// literal such as "[10,50,100]", which ClickHouse parses into the column's
+// array type. It reads an array of unsigned integers from plain digits only
+// (no sign, fraction, exponent or leading zero), so the literal is checked
+// against the element type here.
+const LIST_COLUMN_ELEMENT: Record<string, "integer" | "number"> = {
+  BucketCounts: "integer",
+  ExplicitBounds: "number",
+  PositiveBucketCounts: "integer",
+  NegativeBucketCounts: "integer",
+  "ValueAtQuantiles.Value": "number",
+  "ValueAtQuantiles.Quantile": "number",
+};
+const listLiteralPattern = (element: string): RegExp =>
+  new RegExp(`^\\[ *(?:${element} *(?:, *${element} *)*)?\\]$`);
+const LIST_LITERAL: Record<"integer" | "number", RegExp> = {
+  integer: listLiteralPattern(String.raw`(?:0|[1-9]\d*)`),
+  number: listLiteralPattern(
+    String.raw`-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?`
+  ),
+};
+const LIST_LITERAL_EXAMPLE: Record<"integer" | "number", string> = {
+  integer: '"[19,29,10,4]"',
+  number: '"[0.5,0.99]"',
+};
+
+/**
+ * Whether `value` spells a whole list the list column can be compared to with
+ * eq or neq: numbers separated by commas inside brackets ("[10,50,100]"), and
+ * for a column of counts only whole numbers without a sign.
+ */
+export function isListFilterLiteral(column: string, value: string): boolean {
+  const element = LIST_COLUMN_ELEMENT[column];
+  return element !== undefined && LIST_LITERAL[element].test(value);
+}
+
 // The last nanosecond a ClickHouse DateTime64(9) or a signed 64-bit integer
 // can hold: 2262-04-11T23:47:16.854775807Z.
 const MAX_TIME_NS = (1n << 63n) - 1n;
-// 1e14 ns is 1970-01-02T03:46:40Z. A smaller value is epoch seconds (1.8e9
-// today) or milliseconds (1.8e12) sent where nanoseconds (1.8e18) belong;
-// read as nanoseconds it would match every row or none, and say nothing.
-const MIN_PLAUSIBLE_TIME_NS = 100_000_000_000_000n;
+// 1e17 ns is 1973-03-03T09:46:40Z. A smaller value is epoch seconds (1.8e9
+// today), milliseconds (1.8e12) or microseconds (1.8e15) sent where
+// nanoseconds (1.8e18) belong; read as nanoseconds it would match every row
+// or none, and say nothing.
+const MIN_PLAUSIBLE_TIME_NS = 100_000_000_000_000_000n;
 const TIME_TEXT =
   /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?(Z|[+-]\d{2}:\d{2})?$/;
 const TIME_NANOSECONDS =
@@ -1008,8 +1054,8 @@ export function parseTimeFilterValue(
   };
   const tooSmall = () =>
     refuse(
-      `is a time, compared in nanoseconds since the Unix epoch: ${shown} looks like seconds or milliseconds. ` +
-        `Convert it to nanoseconds (seconds × 1e9, milliseconds × 1e6)` +
+      `is a time, compared in nanoseconds since the Unix epoch: ${shown} looks like seconds, milliseconds or microseconds. ` +
+        `Convert it to nanoseconds (seconds × 1e9, milliseconds × 1e6, microseconds × 1e3)` +
         (isRange
           ? `; to bound a query by ISO 8601 date-times, use timeDimension.`
           : `, or pass an ISO 8601 date-time such as "2026-12-01T00:00:00.137Z".`)
@@ -1029,7 +1075,7 @@ export function parseTimeFilterValue(
   }
 
   if (typeof value === "number" && !Number.isInteger(value)) {
-    return Number.isFinite(value) && Math.abs(value) < 1e14
+    return Number.isFinite(value) && Math.abs(value) < 1e17
       ? tooSmall()
       : refuse(
           `is a time: ${shown} is not a whole number of nanoseconds. Use ${forms}.`
@@ -1042,6 +1088,23 @@ export function parseTimeFilterValue(
     );
   }
   if (ns !== 0n && ns < MIN_PLAUSIBLE_TIME_NS) return tooSmall();
+  // A JSON number holds integers exactly only up to 2^53, and nanoseconds
+  // since 1970 passed that in April 1970: the number arrives rounded to the
+  // nearest 256. A range bound can live with that; an exact match would
+  // silently miss, so it has to come as text.
+  if (
+    typeof value === "number" &&
+    op !== undefined &&
+    !isRange &&
+    !Number.isSafeInteger(value)
+  ) {
+    const held = String(ns);
+    return refuse(
+      `is a time, and "${op}" matches it to the nanosecond, which a JSON number cannot carry` +
+        (held === shown ? "" : ` (${shown} arrived as ${held})`) +
+        `. Pass the digits as a string, such as "1796083200137000000", or an ISO 8601 date-time such as "2026-12-01T00:00:00.137Z".`
+    );
+  }
   return ns;
 }
 
@@ -1077,9 +1140,24 @@ function validateFilterValueKinds(q: KopaiQuery): void {
     if (leaf.op === "isNull" || leaf.op === "isNotNull") continue;
 
     if (kind === "list") {
-      throw new KopaiQueryValidationError(
-        `Column "${col}" holds a list of values, and "${leaf.op}" compares single values; only isNull and isNotNull apply to it.`
-      );
+      const element = LIST_COLUMN_ELEMENT[col] ?? "number";
+      const example = LIST_LITERAL_EXAMPLE[element];
+      if (leaf.op !== "eq" && leaf.op !== "neq") {
+        throw new KopaiQueryValidationError(
+          `Column "${col}" holds a list of values, and "${leaf.op}" compares single values; ` +
+            `compare the whole list with eq or neq (a string such as ${example}), or use isNull / isNotNull.`
+        );
+      }
+      if (
+        typeof leaf.value !== "string" ||
+        !isListFilterLiteral(col, leaf.value)
+      ) {
+        throw new KopaiQueryValidationError(
+          `Column "${col}" holds a list of ${element === "integer" ? "whole numbers" : "numbers"}: ${JSON.stringify(leaf.value)} is not one. ` +
+            `Write the whole list as a string, such as ${example}.`
+        );
+      }
+      continue;
     }
 
     if (

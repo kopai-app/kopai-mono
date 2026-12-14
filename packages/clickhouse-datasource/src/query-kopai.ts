@@ -116,10 +116,15 @@ type ColumnRef = ColumnRefStructural;
 interface ResolvedRef {
   sql: string; // SQL expression to read the value (no alias)
   projectionKey: string; // result key (aggregate row key + orderBy key)
-  // The value is an attribute's text: a Map() lookup, or ServiceName, the
-  // top-level copy of service.name. A number is compared to it through
-  // toFloat64OrNull and a boolean as "true"/"false".
+  // The value is an attribute's text out of a Map() lookup. A number is
+  // compared to it through toFloat64OrNull and a boolean as "true"/"false".
   isString: boolean;
+  // ServiceName, the top-level String column that stands in for the
+  // service.name attribute. It is read as the column it is wherever that
+  // works (MIN, MAX, in, notIn, text comparisons), and as an attribute's
+  // text where a String column has no meaning: arithmetic, a range, a
+  // number or a boolean to equal.
+  textColumn: boolean;
   // A Map() lookup, where a missing key reads as "": COUNT_DISTINCT must not
   // count that as a value.
   emptyIsMissing: boolean;
@@ -160,6 +165,7 @@ function resolveRefSql(signal: Signal, ref: ColumnRef): ResolvedRef {
       sql: `${ref.container}[${quoteLiteral(ref.key)}]`,
       projectionKey: `${ref.container}.${ref.key}`,
       isString: true,
+      textColumn: false,
       emptyIsMissing: true,
       column: ref.container,
     };
@@ -175,6 +181,7 @@ function resolveRefSql(signal: Signal, ref: ColumnRef): ResolvedRef {
       sql: `\`${ref}\``,
       projectionKey: ref,
       isString: false,
+      textColumn: false,
       emptyIsMissing: false,
       column: ref,
     };
@@ -185,7 +192,8 @@ function resolveRefSql(signal: Signal, ref: ColumnRef): ResolvedRef {
     return {
       sql: `\`${override}\``,
       projectionKey: ref,
-      isString: true,
+      isString: false,
+      textColumn: true,
       emptyIsMissing: false,
       column: override,
     };
@@ -197,6 +205,7 @@ function resolveRefSql(signal: Signal, ref: ColumnRef): ResolvedRef {
       sql: `${resolved.container}[${quoteLiteral(resolved.key)}]`,
       projectionKey: ref,
       isString: true,
+      textColumn: false,
       emptyIsMissing: true,
       column: resolved.container,
     };
@@ -206,6 +215,7 @@ function resolveRefSql(signal: Signal, ref: ColumnRef): ResolvedRef {
     sql: `\`${ref}\``,
     projectionKey: ref,
     isString: false,
+    textColumn: false,
     emptyIsMissing: false,
     column: ref,
   };
@@ -232,6 +242,7 @@ function resolveDimensionSql(
       sql: quoteLiteral(metricType),
       projectionKey: "MetricType",
       isString: true,
+      textColumn: false,
       emptyIsMissing: false,
       column: null,
     };
@@ -294,7 +305,7 @@ function compileFilter(
     case "neq": {
       if (typeof f.value === "boolean") {
         const eq = f.op === "eq" ? "=" : "!=";
-        if (col.isString) {
+        if (col.isString || col.textColumn) {
           // Attribute Map() values are stored as String — bind a string
           // literal so the equality matches stringified booleans.
           const v = f.value ? "true" : "false";
@@ -307,6 +318,12 @@ function compileFilter(
         return `${col.sql} ${eq} {${p}:Bool}`;
       }
       if (typeof f.value === "number") {
+        if (col.textColumn) {
+          // Text against the number's text: no service is named 5, so
+          // `neq 5` keeps every row, as `notIn [5]` does.
+          const p = nextParam(ctx, String(f.value), "s");
+          return `${col.sql} ${kopaiQueryCompiler.NUMBER_COMPARATOR_SQL[f.op]} {${p}:String}`;
+        }
         const numCol = numericCast(col);
         const p = nextParam(ctx, f.value, "n");
         return `${numCol} ${kopaiQueryCompiler.NUMBER_COMPARATOR_SQL[f.op]} {${p}:Float64}`;
@@ -325,7 +342,7 @@ function compileFilter(
     case "gte":
     case "lt":
     case "lte": {
-      const numCol = numericCast(col);
+      const numCol = arithmeticCast(col);
       const p = nextParam(ctx, f.value, "n");
       return `${numCol} ${kopaiQueryCompiler.NUMBER_COMPARATOR_SQL[f.op]} {${p}:Float64}`;
     }
@@ -609,6 +626,18 @@ function numericCast(col: ResolvedRef): string {
   return col.sql;
 }
 
+// The operand of arithmetic or of a range comparison. ServiceName is a String
+// column: MIN, MAX and IN take it as it is, but sum(), avg(), a quantile or
+// `> 5` need a number, as they do of any other attribute.
+function arithmeticCast(col: ResolvedRef): string {
+  return col.textColumn ? `toFloat64OrNull(${col.sql})` : numericCast(col);
+}
+
+// MIN and MAX order text as well as numbers; every other measure computes.
+function measureOperand(col: ResolvedRef, op: string): string {
+  return op === "MIN" || op === "MAX" ? numericCast(col) : arithmeticCast(col);
+}
+
 function escapeLikePattern(text: string): string {
   return text.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
 }
@@ -769,7 +798,7 @@ function compileMeasure(
     return `uniq(${expr}) AS ${alias}`;
   }
   const r = resolveRefSql(signal, m.column);
-  const numCol = numericCast(r);
+  const numCol = measureOperand(r, m.op);
   const denom = bucketSeconds ?? windowSeconds;
   switch (m.op) {
     case "SUM":
@@ -1632,7 +1661,7 @@ function stagedExistingMeasure(
       finalExprs: [`uniqMerge(${state}) AS ${alias}`],
     };
   }
-  const rowExprs = [`${numericCast(r)} AS ${input}`];
+  const rowExprs = [`${measureOperand(r, m.op)} AS ${input}`];
   if (isPercentileOp(m.op)) {
     const level = String(QUANTILE_MAP[m.op]);
     const det = internal(`det${String(i)}`);
