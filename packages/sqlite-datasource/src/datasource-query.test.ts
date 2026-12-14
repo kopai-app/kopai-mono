@@ -155,26 +155,28 @@ describe("OptimizedDatasource.query (KopaiQuery)", () => {
     });
 
     it("filters by SpanName + time-range (number filter)", async () => {
+      // Nanoseconds of a real date: a time filter refuses a number small
+      // enough to be seconds, milliseconds or microseconds.
       await insertSpan({
         traceId: "t1",
         spanId: "s1",
         spanName: "GET /api",
-        startTimeNanos: "1000000000000000",
-        endTimeNanos: "1001000000000000",
+        startTimeNanos: "1700000000000000000",
+        endTimeNanos: "1700000001000000000",
       });
       await insertSpan({
         traceId: "t2",
         spanId: "s2",
         spanName: "POST /api",
-        startTimeNanos: "2000000000000000",
-        endTimeNanos: "2001000000000000",
+        startTimeNanos: "1700000002000000000",
+        endTimeNanos: "1700000003000000000",
       });
       await insertSpan({
         traceId: "t3",
         spanId: "s3",
         spanName: "GET /api",
-        startTimeNanos: "3000000000000000",
-        endTimeNanos: "3001000000000000",
+        startTimeNanos: "1700000004000000000",
+        endTimeNanos: "1700000005000000000",
       });
 
       const result = await readDs.query({
@@ -183,7 +185,7 @@ describe("OptimizedDatasource.query (KopaiQuery)", () => {
         dimensions: ["TraceId", "SpanId", "SpanName", "Timestamp"],
         filters: [
           { column: "SpanName", op: "eq", value: "GET /api" },
-          { column: "Timestamp", op: "lte", value: 1500000000000000 },
+          { column: "Timestamp", op: "lte", value: 1700000001000000000 },
         ],
         timeDimension: WIDE_WINDOW,
       });
@@ -1792,6 +1794,255 @@ describe("OptimizedDatasource.query (KopaiQuery)", () => {
           output: { type: "summary" },
         })
       ).rejects.toThrow(/COUNT_DISTINCT on MetricType/);
+    });
+  });
+
+  // ============================================================
+  // Filter values read for the column they are compared to (KOP-235)
+  // A value means the same on both backends: SQLite used to compare the text
+  // of an ISO date-time or of "true" to an INTEGER and quietly match nothing.
+  // ============================================================
+  describe("filter values on typed columns (KOP-235)", () => {
+    let testConnection: DatabaseSync;
+    let readDs: datasource.ReadTelemetryDatasource;
+
+    // Realistic instants, so the ISO forms name them: 2024-01-01T00:00:01Z …
+    const T1 = "1704067201000000000";
+    const T2 = "1704067202000000000";
+    const T3 = "1704067203000000000";
+
+    beforeEach(async () => {
+      testConnection = initializeDatabase(":memory:");
+      const ds = createOptimizedDatasource(testConnection);
+      readDs = ds;
+      const insertSpan = createInsertSpan(ds);
+      const insertSum = createInsertSum(ds);
+      await insertSpan({
+        traceId: "t1",
+        spanId: "s1",
+        startTimeNanos: T1,
+        endTimeNanos: "1704067201005000000",
+      });
+      await insertSpan({
+        traceId: "t2",
+        spanId: "s2",
+        startTimeNanos: T2,
+        endTimeNanos: "1704067202002000000",
+      });
+      await insertSpan({
+        traceId: "t3",
+        spanId: "s3",
+        startTimeNanos: T3,
+        endTimeNanos: "1704067203015000000",
+      });
+      await insertSum({
+        metricName: "requests",
+        timeUnixNano: T1,
+        value: 1,
+        isMonotonic: true,
+        aggregationTemporality: "AGGREGATION_TEMPORALITY_CUMULATIVE",
+      });
+      await insertSum({
+        metricName: "queue.depth",
+        timeUnixNano: T2,
+        value: 2,
+        isMonotonic: false,
+        aggregationTemporality: "AGGREGATION_TEMPORALITY_DELTA",
+      });
+    });
+
+    afterEach(() => {
+      testConnection.close();
+    });
+
+    const spans = async (
+      filters: kopaiQueryNs.TraceRawQuery["filters"]
+    ): Promise<string[]> => {
+      const result = await readDs.query({
+        signal: "traces",
+        mode: "raw",
+        filters,
+        timeDimension: WIDE_WINDOW,
+      });
+      return result.data.map((r) => String(r.SpanId)).sort();
+    };
+
+    const sumNames = async (
+      filter: NonNullable<kopaiQueryNs.MetricRawQuery["filters"]>[number]
+    ): Promise<string[]> => {
+      const result = await readDs.query({
+        signal: "metrics",
+        mode: "raw",
+        filters: [{ column: "MetricType", op: "eq", value: "Sum" }, filter],
+        timeDimension: WIDE_WINDOW,
+      });
+      return result.data.map((r) => String(r.MetricName)).sort();
+    };
+
+    it("a time column takes nanoseconds as a number or a digit string", async () => {
+      expect(
+        await spans([{ column: "Timestamp", op: "gte", value: Number(T2) }])
+      ).toEqual(["s2", "s3"]);
+      expect(
+        await spans([{ column: "Timestamp", op: "eq", value: T2 }])
+      ).toEqual(["s2"]);
+      expect(
+        await spans([{ column: "Timestamp", op: "notIn", values: [T1, T3] }])
+      ).toEqual(["s2"]);
+    });
+
+    it("a time column takes an ISO 8601 date-time", async () => {
+      expect(
+        await spans([
+          { column: "Timestamp", op: "eq", value: "2024-01-01T00:00:02Z" },
+        ])
+      ).toEqual(["s2"]);
+      expect(
+        await spans([
+          {
+            column: "Timestamp",
+            op: "neq",
+            value: "2024-01-01T01:00:02+01:00",
+          },
+        ])
+      ).toEqual(["s1", "s3"]);
+      expect(
+        await spans([
+          {
+            column: "Timestamp",
+            op: "in",
+            values: ["2024-01-01 00:00:01", "2024-01-01T00:00:03.000Z"],
+          },
+        ])
+      ).toEqual(["s1", "s3"]);
+    });
+
+    it("refuses epoch seconds on a time column and says which unit it wants", async () => {
+      await expect(
+        spans([{ column: "Timestamp", op: "gte", value: 1704067202 }])
+      ).rejects.toThrow(/looks like seconds, milliseconds or microseconds/);
+      await expect(
+        spans([{ column: "Timestamp", op: "gte", value: 1704067202000000 }])
+      ).rejects.toThrow(/looks like seconds, milliseconds or microseconds/);
+    });
+
+    it("refuses a number on an exact time match: it cannot carry nanoseconds", async () => {
+      await expect(
+        spans([{ column: "Timestamp", op: "eq", value: Number(T2) }])
+      ).rejects.toThrow(
+        /matches it to the nanosecond.*Pass the digits as a string/
+      );
+    });
+
+    it("a numeric column takes inf and nan, which JSON has no number for", async () => {
+      expect(
+        await spans([{ column: "Duration", op: "eq", value: "inf" }])
+      ).toEqual([]);
+      expect(
+        await spans([{ column: "Duration", op: "neq", value: "-inf" }])
+      ).toEqual(["s1", "s2", "s3"]);
+      expect(
+        await spans([{ column: "Duration", op: "eq", value: "nan" }])
+      ).toEqual([]);
+    });
+
+    it("a numeric column takes a string that spells a number", async () => {
+      expect(
+        await spans([{ column: "Duration", op: "eq", value: "5000000" }])
+      ).toEqual(["s1"]);
+      expect(
+        await spans([
+          { column: "Duration", op: "in", values: ["5e6", "2000000"] },
+        ])
+      ).toEqual(["s1", "s2"]);
+      expect(
+        await spans([{ column: "Duration", op: "eq", value: "1.5" }])
+      ).toEqual([]);
+      await expect(
+        spans([{ column: "Duration", op: "eq", value: "kop" }])
+      ).rejects.toThrow(/"Duration" holds numbers: "kop" is not a number/);
+      await expect(
+        spans([{ column: "Duration", op: "contains", value: "5" }])
+      ).rejects.toThrow(
+        /"Duration" holds numbers, and "contains" matches text/
+      );
+    });
+
+    it("IsMonotonic takes true and false however they are spelled", async () => {
+      const column = "IsMonotonic";
+      expect(await sumNames({ column, op: "eq", value: true })).toEqual([
+        "requests",
+      ]);
+      expect(await sumNames({ column, op: "eq", value: "TRUE" })).toEqual([
+        "requests",
+      ]);
+      expect(await sumNames({ column, op: "neq", value: "1" })).toEqual([
+        "queue.depth",
+      ]);
+      expect(await sumNames({ column, op: "in", values: ["false"] })).toEqual([
+        "queue.depth",
+      ]);
+      await expect(
+        sumNames({ column, op: "eq", value: "kop" })
+      ).rejects.toThrow(/"IsMonotonic" holds true or false: "kop" is neither/);
+    });
+
+    it("AggregationTemporality is filtered by the name rows show", async () => {
+      const column = "AggregationTemporality";
+      expect(
+        await sumNames({
+          column,
+          op: "eq",
+          value: "AGGREGATION_TEMPORALITY_DELTA",
+        })
+      ).toEqual(["queue.depth"]);
+      expect(
+        await sumNames({ column, op: "contains", value: "cumul" })
+      ).toEqual(["requests"]);
+    });
+
+    it("refuses a boolean on a text column and a single value on a list column", async () => {
+      await expect(
+        spans([{ column: "SpanName", op: "eq", value: true }])
+      ).rejects.toThrow(/"SpanName" holds text/);
+      const histograms = (
+        filter: NonNullable<kopaiQueryNs.MetricRawQuery["filters"]>[number]
+      ) =>
+        readDs.query({
+          signal: "metrics",
+          mode: "raw",
+          filters: [
+            { column: "MetricType", op: "eq", value: "Histogram" },
+            filter,
+          ],
+          timeDimension: WIDE_WINDOW,
+        });
+      await expect(
+        histograms({ column: "BucketCounts", op: "contains", value: "1" })
+      ).rejects.toThrow(/"BucketCounts" holds a list of values/);
+      await expect(
+        histograms({ column: "BucketCounts", op: "eq", value: "kop" })
+      ).rejects.toThrow(/"BucketCounts" holds a list of whole numbers/);
+      // The whole list, as text, is compared as before.
+      const answered = await histograms({
+        column: "BucketCounts",
+        op: "eq",
+        value: "[1]",
+      });
+      expect(answered.data).toEqual([]);
+    });
+
+    it("refuses a measure alias that is also a dimension", async () => {
+      await expect(
+        readDs.query({
+          signal: "traces",
+          mode: "aggregate",
+          measures: [{ op: "COUNT", as: "SpanName" }],
+          dimensions: ["SpanName"],
+          timeDimension: WIDE_WINDOW,
+          output: { type: "summary" },
+        })
+      ).rejects.toThrow(/Measure alias "SpanName" is also a dimension/);
     });
   });
 

@@ -179,9 +179,10 @@ export function timeColumnForSignal(signal: Signal): "TimeUnix" | "Timestamp" {
   return signal === "metrics" ? "TimeUnix" : "Timestamp";
 }
 
-// Temporal structural columns per signal. Stored as nanosecond integers, so
-// numeric comparison filters on them are valid (used by the numeric-op
-// validation below to avoid rejecting legitimate time-bound filters).
+// Temporal structural columns per signal. A filter may compare one to a
+// number, which is nanoseconds since the Unix epoch, or to a date-time string
+// (parseTimeFilterValue); the numeric-op validation below therefore lets
+// numbers through on them.
 const TIME_STRUCTURAL_COLUMNS: Record<Signal, ReadonlySet<string>> = {
   traces: new Set(["Timestamp"]),
   logs: new Set(["Timestamp"]),
@@ -720,6 +721,27 @@ export function validateKopaiQuery(q: KopaiQuery): void {
       aliases.add(m.as);
     }
 
+    // A result row is one object: its keys are the dimensions, bucket_start
+    // for a time series, and the measure aliases. An alias that repeats one
+    // of the others leaves a single key for two values (and ClickHouse
+    // refuses the SQL), so the measure has to be renamed.
+    const dimensionKeys = new Set<string>();
+    for (const d of q.dimensions ?? []) {
+      dimensionKeys.add(columnRefProjectionKey(d));
+    }
+    for (const m of q.measures) {
+      if (dimensionKeys.has(m.as)) {
+        throw new KopaiQueryValidationError(
+          `Measure alias "${m.as}" is also a dimension of this query, and a result row has one key per name; rename the measure.`
+        );
+      }
+      if (q.output.type === "timeSeries" && m.as === "bucket_start") {
+        throw new KopaiQueryValidationError(
+          `Measure alias "bucket_start" is the key a time series gives each bucket's start; rename the measure.`
+        );
+      }
+    }
+
     // HAVING references must point at known aliases.
     if (q.havings) {
       for (const h of q.havings) {
@@ -829,6 +851,356 @@ export function validateKopaiQuery(q: KopaiQuery): void {
         `Column "${col}" is not numeric; the "${leaf.op}" operator/value requires a numeric column. ` +
           `Use a string value, or choose a numeric column.`
       );
+    }
+  }
+
+  validateFilterValueKinds(q);
+}
+
+// ============================================================
+// Filter values and the kind of column they are compared to
+// ============================================================
+// A structural column holds one kind of value, and a filter that compares it
+// to another kind has no answer: ClickHouse refuses the SQL (ILIKE on a
+// number, a Bool against a String, "kop" parsed as a UInt64), which reaches
+// the caller as a server error it cannot repair from, and SQLite quietly
+// matches nothing. The check above stops a number aimed at a text column;
+// this one stops the rest, and each message says what the column accepts.
+// Attribute and semconv refs are exempt: their values are stored as text and
+// the backends coerce them.
+
+export type StructuralColumnKind =
+  "text" | "number" | "boolean" | "time" | "list";
+
+const BOOLEAN_STRUCTURAL_COLUMNS: ReadonlySet<string> = new Set([
+  "IsMonotonic",
+]);
+
+/**
+ * The kind of value a structural column holds, or undefined for an attribute
+ * or semconv ref. AggregationTemporality is text: rows carry its OTLP name
+ * (AGGREGATION_TEMPORALITY_DELTA), whatever a backend stores.
+ */
+export function structuralColumnKind(
+  signal: Signal,
+  column: string
+): StructuralColumnKind | undefined {
+  if (resolveColumn(signal, column).kind !== "structural") return undefined;
+  if (TIME_STRUCTURAL_COLUMNS[signal].has(column)) return "time";
+  if (signal !== "metrics") {
+    return NUMERIC_STRUCTURAL_COLUMNS[signal].has(column) ? "number" : "text";
+  }
+  if (BOOLEAN_STRUCTURAL_COLUMNS.has(column)) return "boolean";
+  if (Object.prototype.hasOwnProperty.call(ARRAY_COLUMN_FIX, column)) {
+    return "list";
+  }
+  return NUMERIC_STRUCTURAL_COLUMNS.metrics.has(column) ? "number" : "text";
+}
+
+// `\d+(?:\.\d*)?`, not `\d+\.?\d*`: the latter can split one digit run in
+// many ways and takes quadratic time to refuse a long one.
+const NUMERIC_TEXT = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const INTEGER_TEXT = /^[+-]?\d+$/;
+
+const NON_FINITE_TEXT = /^(?:([+-]?)(?:inf|infinity)|[+-]?nan)$/i;
+
+/**
+ * The number a string spells ("17", "-1.5", "1e3"), or undefined. "inf",
+ * "-inf" and "nan" (in any case, "infinity" too) are the only way a JSON
+ * request can name those values, so they count; a number too large for a
+ * double reads as an infinity, as the databases read it.
+ */
+export function parseNumericText(value: string): number | undefined {
+  if (NUMERIC_TEXT.test(value)) return Number(value);
+  const nonFinite = NON_FINITE_TEXT.exec(value);
+  if (nonFinite === null) return undefined;
+  if (nonFinite[1] === undefined) return Number.NaN;
+  return nonFinite[1] === "-" ? -Infinity : Infinity;
+}
+
+/**
+ * The integer a string spells exactly ("17", "-5", "007"), or undefined for
+ * anything else, "1.0" and "1e3" included. A JavaScript number holds integers
+ * exactly only up to 2^53; a backend binds this instead where the column is a
+ * 64-bit integer.
+ */
+export function parseIntegerText(value: string): bigint | undefined {
+  return INTEGER_TEXT.test(value) ? BigInt(value) : undefined;
+}
+
+/** The boolean a string spells ("true", "false", "1", "0"), or undefined. */
+export function parseBooleanText(value: string): boolean | undefined {
+  const v = value.toLowerCase();
+  if (v === "true" || v === "1") return true;
+  if (v === "false" || v === "0") return false;
+  return undefined;
+}
+
+// What a list column holds. A filter compares one whole: eq or neq against a
+// literal such as "[10,50,100]", which ClickHouse parses into the column's
+// array type. It reads an array of unsigned integers from plain digits only
+// (no sign, fraction, exponent or leading zero), so the literal is checked
+// against the element type here.
+const LIST_COLUMN_ELEMENT: Record<string, "integer" | "number"> = {
+  BucketCounts: "integer",
+  ExplicitBounds: "number",
+  PositiveBucketCounts: "integer",
+  NegativeBucketCounts: "integer",
+  "ValueAtQuantiles.Value": "number",
+  "ValueAtQuantiles.Quantile": "number",
+};
+const listLiteralPattern = (element: string): RegExp =>
+  new RegExp(`^\\[ *(?:${element} *(?:, *${element} *)*)?\\]$`);
+const LIST_LITERAL: Record<"integer" | "number", RegExp> = {
+  integer: listLiteralPattern(String.raw`(?:0|[1-9]\d*)`),
+  number: listLiteralPattern(
+    String.raw`-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?`
+  ),
+};
+const LIST_LITERAL_EXAMPLE: Record<"integer" | "number", string> = {
+  integer: '"[19,29,10,4]"',
+  number: '"[0.5,0.99]"',
+};
+
+/**
+ * Whether `value` spells a whole list the list column can be compared to with
+ * eq or neq: numbers separated by commas inside brackets ("[10,50,100]"), and
+ * for a column of counts only whole numbers without a sign.
+ */
+export function isListFilterLiteral(column: string, value: string): boolean {
+  const element = LIST_COLUMN_ELEMENT[column];
+  return element !== undefined && LIST_LITERAL[element].test(value);
+}
+
+// The last nanosecond a ClickHouse DateTime64(9) or a signed 64-bit integer
+// can hold: 2262-04-11T23:47:16.854775807Z.
+const MAX_TIME_NS = (1n << 63n) - 1n;
+// 1e17 ns is 1973-03-03T09:46:40Z. A smaller value is epoch seconds (1.8e9
+// today), milliseconds (1.8e12) or microseconds (1.8e15) sent where
+// nanoseconds (1.8e18) belong; read as nanoseconds it would match every row
+// or none, and say nothing.
+const MIN_PLAUSIBLE_TIME_NS = 100_000_000_000_000_000n;
+const TIME_TEXT =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?(Z|[+-]\d{2}:\d{2})?$/;
+const TIME_NANOSECONDS =
+  "nanoseconds since the Unix epoch, as result rows show it";
+const TIME_VALUE_FORMS =
+  `${TIME_NANOSECONDS} (a number, or a digit string such as "1796083200137000000" to keep every digit), ` +
+  `or an ISO 8601 date-time such as "2026-12-01T00:00:00.137Z"`;
+// gt/gte/lt/lte take a number only (the schema), so their messages must not
+// offer a date-time string: the caller would follow it into a schema error.
+const TIME_RANGE_FORMS = `a number of ${TIME_NANOSECONDS}; to bound a query by ISO 8601 date-times, use timeDimension`;
+const RANGE_OPS: ReadonlySet<string> = new Set(["gt", "gte", "lt", "lte"]);
+
+function timeTextToNanos(value: string): bigint | undefined {
+  const m = TIME_TEXT.exec(value);
+  if (!m) return undefined;
+  const [, y, mo, d, h = "00", mi = "00", s = "00", frac = "", zone] = m;
+  const parts = [y, mo, d, h, mi, s].map(Number);
+  const [year, month, day, hour, minute, second] = parts as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const ms = Date.UTC(year, month - 1, day, hour, minute, second);
+  const back = new Date(ms);
+  // Date.UTC rolls an impossible field over (month 13, day 31 of a 30-day
+  // month, hour 24) instead of refusing it.
+  if (
+    Number.isNaN(ms) ||
+    back.getUTCFullYear() !== year ||
+    back.getUTCMonth() !== month - 1 ||
+    back.getUTCDate() !== day ||
+    back.getUTCHours() !== hour ||
+    back.getUTCMinutes() !== minute ||
+    back.getUTCSeconds() !== second
+  ) {
+    return undefined;
+  }
+  let offsetMs = 0;
+  if (zone !== undefined && zone !== "Z") {
+    const sign = zone.startsWith("-") ? -1 : 1;
+    const oh = Number(zone.slice(1, 3));
+    const om = Number(zone.slice(4, 6));
+    if (oh > 23 || om > 59) return undefined;
+    offsetMs = sign * (oh * 60 + om) * 60_000;
+  }
+  return (
+    BigInt(ms - offsetMs) * 1_000_000n + BigInt(frac.padEnd(9, "0") || "0")
+  );
+}
+
+/**
+ * The instant a filter value on a time column names, in nanoseconds since the
+ * Unix epoch. A number or digit string is nanoseconds, the unit result rows
+ * carry; a date-time string is ISO 8601, read as UTC when it has no zone.
+ * Throws KopaiQueryValidationError for anything else; `op` is the filter's
+ * operator and only shapes that message. Both backends compile time filters
+ * from this, so a value means the same instant on each.
+ */
+export function parseTimeFilterValue(
+  column: string,
+  value: string | number,
+  op?: string
+): bigint {
+  const shown = JSON.stringify(value);
+  const isRange = op !== undefined && RANGE_OPS.has(op);
+  const forms = isRange ? TIME_RANGE_FORMS : TIME_VALUE_FORMS;
+  const refuse = (problem: string): never => {
+    throw new KopaiQueryValidationError(`Column "${column}" ${problem}`);
+  };
+  const tooSmall = () =>
+    refuse(
+      `is a time, compared in nanoseconds since the Unix epoch: ${shown} looks like seconds, milliseconds or microseconds. ` +
+        `Convert it to nanoseconds (seconds × 1e9, milliseconds × 1e6, microseconds × 1e3)` +
+        (isRange
+          ? `; to bound a query by ISO 8601 date-times, use timeDimension.`
+          : `, or pass an ISO 8601 date-time such as "2026-12-01T00:00:00.137Z".`)
+    );
+
+  if (typeof value === "string" && !/^\d+$/.test(value)) {
+    const ns = timeTextToNanos(value);
+    if (ns === undefined) {
+      return refuse(`is a time: ${shown} is not a time value. Use ${forms}.`);
+    }
+    if (ns < 0n || ns > MAX_TIME_NS) {
+      return refuse(
+        `is a time: ${shown} is outside the range a time column holds (1970-01-01 to 2262-04-11).`
+      );
+    }
+    return ns;
+  }
+
+  if (typeof value === "number" && !Number.isInteger(value)) {
+    return Number.isFinite(value) && Math.abs(value) < 1e17
+      ? tooSmall()
+      : refuse(
+          `is a time: ${shown} is not a whole number of nanoseconds. Use ${forms}.`
+        );
+  }
+  const ns = BigInt(value);
+  if (ns < 0n || ns > MAX_TIME_NS) {
+    return refuse(
+      `is a time: ${shown} nanoseconds is outside the range a time column holds (0 to ${String(MAX_TIME_NS)}, the year 2262).`
+    );
+  }
+  if (ns !== 0n && ns < MIN_PLAUSIBLE_TIME_NS) return tooSmall();
+  // A JSON number holds integers exactly only up to 2^53, and nanoseconds
+  // since 1970 passed that in April 1970: the number arrives rounded to the
+  // nearest 256. A range bound can live with that; an exact match would
+  // silently miss, so it has to come as text.
+  if (
+    typeof value === "number" &&
+    op !== undefined &&
+    !isRange &&
+    !Number.isSafeInteger(value)
+  ) {
+    const held = String(ns);
+    return refuse(
+      `is a time, and "${op}" matches it to the nanosecond, which a JSON number cannot carry` +
+        (held === shown ? "" : ` (${shown} arrived as ${held})`) +
+        `. Pass the digits as a string, such as "1796083200137000000", or an ISO 8601 date-time such as "2026-12-01T00:00:00.137Z".`
+    );
+  }
+  return ns;
+}
+
+const KIND_HOLDS: Record<Exclude<StructuralColumnKind, "text">, string> = {
+  number: "holds numbers",
+  boolean: "holds true or false",
+  time: "is a time",
+  list: "holds a list of values",
+};
+
+function filterLeafValues(
+  leaf: FilterLeaf
+): readonly (string | number | boolean)[] {
+  switch (leaf.op) {
+    case "isNull":
+    case "isNotNull":
+      return [];
+    case "in":
+    case "notIn":
+      return leaf.values;
+    default:
+      return [leaf.value];
+  }
+}
+
+function validateFilterValueKinds(q: KopaiQuery): void {
+  for (const leaf of collectFilterLeaves(q.filters)) {
+    const col = leaf.column;
+    if (typeof col !== "string") continue;
+    if (col === "MetricType") continue; // checked by the MetricType pin
+    const kind = structuralColumnKind(q.signal, col);
+    if (kind === undefined) continue;
+    if (leaf.op === "isNull" || leaf.op === "isNotNull") continue;
+
+    if (kind === "list") {
+      const element = LIST_COLUMN_ELEMENT[col] ?? "number";
+      const example = LIST_LITERAL_EXAMPLE[element];
+      if (leaf.op !== "eq" && leaf.op !== "neq") {
+        throw new KopaiQueryValidationError(
+          `Column "${col}" holds a list of values, and "${leaf.op}" compares single values; ` +
+            `compare the whole list with eq or neq (a string such as ${example}), or use isNull / isNotNull.`
+        );
+      }
+      if (
+        typeof leaf.value !== "string" ||
+        !isListFilterLiteral(col, leaf.value)
+      ) {
+        throw new KopaiQueryValidationError(
+          `Column "${col}" holds a list of ${element === "integer" ? "whole numbers" : "numbers"}: ${JSON.stringify(leaf.value)} is not one. ` +
+            `Write the whole list as a string, such as ${example}.`
+        );
+      }
+      continue;
+    }
+
+    if (
+      leaf.op === "contains" ||
+      leaf.op === "notContains" ||
+      leaf.op === "startsWith" ||
+      leaf.op === "endsWith"
+    ) {
+      if (kind === "text") continue;
+      throw new KopaiQueryValidationError(
+        `Column "${col}" ${KIND_HOLDS[kind]}, and "${leaf.op}" matches text; ` +
+          `compare it with eq, neq, gt, gte, lt, lte, in or notIn.`
+      );
+    }
+
+    for (const v of filterLeafValues(leaf)) {
+      const shown = JSON.stringify(v);
+      if (kind === "text") {
+        if (typeof v === "boolean") {
+          throw new KopaiQueryValidationError(
+            `Column "${col}" holds text and cannot be compared to the boolean ${shown}; use a string value.`
+          );
+        }
+      } else if (kind === "number") {
+        if (typeof v === "string" && parseNumericText(v) === undefined) {
+          throw new KopaiQueryValidationError(
+            `Column "${col}" holds numbers: ${shown} is not a number.`
+          );
+        }
+      } else if (kind === "boolean") {
+        if (typeof v === "string" && parseBooleanText(v) === undefined) {
+          throw new KopaiQueryValidationError(
+            `Column "${col}" holds true or false: ${shown} is neither. Use true or false.`
+          );
+        }
+      } else {
+        if (typeof v === "boolean") {
+          throw new KopaiQueryValidationError(
+            `Column "${col}" is a time and cannot be compared to the boolean ${shown}. Use ${TIME_VALUE_FORMS}.`
+          );
+        }
+        parseTimeFilterValue(col, v, leaf.op);
+      }
     }
   }
 }

@@ -945,7 +945,7 @@ const buildFilterExpr = <C extends z.ZodType>(
       }),
     ])
     .describe(
-      "Leaf filter on a column. Discriminated on `op`: eq/neq accept string|number|boolean; contains/notContains/startsWith/endsWith require a string; gt/gte/lt/lte require a number; in/notIn take a non-empty `values` array whose elements are all strings or all numbers (mixed arrays are rejected); isNull/isNotNull take no value."
+      'Leaf filter on a column. Discriminated on `op`: eq/neq accept string|number|boolean; contains/notContains/startsWith/endsWith require a string; gt/gte/lt/lte require a number; in/notIn take a non-empty `values` array whose elements are all strings or all numbers (mixed arrays are rejected); isNull/isNotNull take no value. A value has to suit the column: text for a text column, a number (or a string spelling one) for a numeric column. On a time column (Timestamp, TimeUnix, StartTimeUnix) values are nanoseconds since the Unix epoch, as result rows show it: gt/gte/lt/lte take them as a number (a JSON number rounds nanoseconds to the nearest 256), and eq/neq/in/notIn, which match to the nanosecond, take them as a digit string such as "1796083200137000000" or as an ISO 8601 date-time string such as "2026-12-01T00:00:00.137Z". A list column (BucketCounts, ExplicitBounds and the like) is compared whole, with eq/neq against a string such as "[10,50,100]".'
     );
 
   // `z.lazy(...)` returns `ZodLazy<...>` whose inferred type does not
@@ -1381,8 +1381,9 @@ export const METRIC_TYPES = [
 // Hand-maintained: storage types are not recoverable from
 // denormalized-signals-zod.ts, which models the JSON wire shape (e.g.
 // Duration / *Unix are nanosecond strings in JSON but numeric/temporal
-// columns in storage). Time columns are deliberately excluded — they are
-// filtered via timeDimension, not numeric comparisons.
+// columns in storage). Time columns are deliberately excluded: the compiler
+// keeps them in their own list and parses their filter values as instants
+// (structuralColumnKind, parseTimeFilterValue).
 export const NUMERIC_STRUCTURAL_COLUMNS: Record<Signal, ReadonlySet<string>> = {
   traces: new Set(["Duration"]),
   logs: new Set(["SeverityNumber", "TraceFlags"]),

@@ -4,10 +4,17 @@ import {
   KopaiQueryValidationError,
   collectFilterColumns,
   compileTimeWindow,
+  allStructuralColumns,
   extractMetricType,
   findMetricTypePin,
   orderByWithoutMetricType,
+  isListFilterLiteral,
+  parseBooleanText,
+  parseIntegerText,
   parseKopaiQuery,
+  parseNumericText,
+  parseTimeFilterValue,
+  structuralColumnKind,
   validateKopaiQuery,
 } from "./kopai-query-compiler.js";
 import type { KopaiQuery, TimeDimension } from "./kopai-query.js";
@@ -699,5 +706,709 @@ describe("orderByWithoutMetricType (KOP-235)", () => {
     const input = [metricTypeItem, nameItem];
     orderByWithoutMetricType("metrics", input);
     expect(input).toEqual([metricTypeItem, nameItem]);
+  });
+});
+
+// A filter value has to suit the kind of column it is compared to. Before
+// these checks such a query reached ClickHouse, which refused the SQL, and
+// the caller got a server error it could not repair from (KOP-235 follow-up).
+describe("filter values suit the column they are compared to (KOP-235)", () => {
+  const raw = (signal: string, filters: unknown[]): KopaiQuery =>
+    asTestQuery({ signal, mode: "raw", timeDimension: tdRelative, filters });
+  const traces = (filter: object) => raw("traces", [filter]);
+  const logs = (filter: object) => raw("logs", [filter]);
+  const metrics = (type: string, filter: object) =>
+    raw("metrics", [{ column: "MetricType", op: "eq", value: type }, filter]);
+  const refuses = (q: KopaiQuery, message: RegExp) => {
+    expect(() => validateKopaiQuery(q)).toThrow(KopaiQueryValidationError);
+    expect(() => validateKopaiQuery(q)).toThrow(message);
+  };
+  const accepts = (q: KopaiQuery) =>
+    expect(() => validateKopaiQuery(q)).not.toThrow();
+
+  describe("structuralColumnKind", () => {
+    it("gives every structural column of every signal a kind", () => {
+      for (const signal of ["traces", "logs", "metrics"] as const) {
+        for (const column of allStructuralColumns(signal)) {
+          expect(
+            structuralColumnKind(signal, column),
+            `${signal}.${column}`
+          ).toBeDefined();
+        }
+      }
+    });
+
+    it("names the kind of each column that is not text", () => {
+      const notText: Record<string, Record<string, string>> = {};
+      for (const signal of ["traces", "logs", "metrics"] as const) {
+        const kinds: Record<string, string> = {};
+        for (const column of allStructuralColumns(signal)) {
+          const kind = structuralColumnKind(signal, column);
+          if (kind !== undefined && kind !== "text") kinds[column] = kind;
+        }
+        notText[signal] = kinds;
+      }
+      expect(notText).toEqual({
+        traces: { Timestamp: "time", Duration: "number" },
+        logs: {
+          Timestamp: "time",
+          SeverityNumber: "number",
+          TraceFlags: "number",
+        },
+        metrics: {
+          TimeUnix: "time",
+          StartTimeUnix: "time",
+          Value: "number",
+          Count: "number",
+          Sum: "number",
+          Min: "number",
+          Max: "number",
+          Flags: "number",
+          Scale: "number",
+          ZeroCount: "number",
+          PositiveOffset: "number",
+          NegativeOffset: "number",
+          IsMonotonic: "boolean",
+          BucketCounts: "list",
+          ExplicitBounds: "list",
+          PositiveBucketCounts: "list",
+          NegativeBucketCounts: "list",
+          "ValueAtQuantiles.Quantile": "list",
+          "ValueAtQuantiles.Value": "list",
+        },
+      });
+    });
+
+    it("is undefined for an attribute and for a semconv attribute", () => {
+      expect(structuralColumnKind("traces", "service.name")).toBeUndefined();
+      expect(structuralColumnKind("traces", "http.route")).toBeUndefined();
+    });
+  });
+
+  describe("parseTimeFilterValue", () => {
+    const T = 1796083200137000000n; // 2026-12-01T00:00:00.137Z
+    it.each([
+      ["a nanosecond digit string", "1796083200137000000", T],
+      ["an ISO date-time in UTC", "2026-12-01T00:00:00.137Z", T],
+      ["an ISO date-time with an offset", "2026-12-01T01:00:00.137+01:00", T],
+      [
+        "an ISO date-time with a negative offset",
+        "2026-11-30T19:30:00.137-04:30",
+        T,
+      ],
+      ["a date-time with no zone, read as UTC", "2026-12-01T00:00:00.137", T],
+      [
+        "a date and time separated by a space",
+        "2026-12-01 00:00:00.137000000",
+        T,
+      ],
+      [
+        "nanosecond digits in the fraction",
+        "2026-12-01T00:00:00.137000001Z",
+        T + 1n,
+      ],
+      ["no fraction", "2026-12-01T00:00:00Z", T - 137000000n],
+      ["no seconds", "2026-12-01T00:00Z", T - 137000000n],
+      ["a date alone, read as midnight UTC", "2026-12-01", T - 137000000n],
+      ["zero, the unset time", "0", 0n],
+    ])("reads %s", (_name, value, expected) => {
+      expect(parseTimeFilterValue("Timestamp", value)).toBe(expected);
+    });
+
+    it("reads a number as nanoseconds", () => {
+      expect(parseTimeFilterValue("Timestamp", 1796083200137000000)).toBe(
+        BigInt(1796083200137000000)
+      );
+      expect(parseTimeFilterValue("StartTimeUnix", 0)).toBe(0n);
+      expect(parseTimeFilterValue("Timestamp", 1e17, "gte")).toBe(
+        100000000000000000n
+      );
+    });
+
+    it.each([
+      ["epoch seconds", 1796083200],
+      ["fractional epoch seconds", 1796083200.5],
+      ["epoch milliseconds", 1796083200137],
+      ["epoch microseconds", 1796083200137000],
+      ["fractional epoch microseconds", 1796083200137000.5],
+      ["epoch seconds as a digit string", "1796083200"],
+      ["epoch microseconds as a digit string", "1796083200137000"],
+    ])("refuses %s and says which unit it wants", (_name, value) => {
+      expect(() => parseTimeFilterValue("Timestamp", value)).toThrow(
+        /"Timestamp" is a time, compared in nanoseconds since the Unix epoch: .* looks like seconds, milliseconds or microseconds\. Convert it to nanoseconds \(seconds × 1e9, milliseconds × 1e6, microseconds × 1e3\)/
+      );
+    });
+
+    it("refuses a number where the match is to the nanosecond", () => {
+      // 1796083200137000000 is not a double: JSON.parse hands over
+      // 1796083200136999936, and an exact match on it finds nothing.
+      for (const op of ["eq", "neq", "in", "notIn"]) {
+        expect(
+          () => parseTimeFilterValue("Timestamp", 1796083200137000000, op),
+          op
+        ).toThrow(
+          new RegExp(
+            `"Timestamp" is a time, and "${op}" matches it to the nanosecond, which a JSON number cannot carry \\(1796083200137000000 arrived as 1796083200136999936\\)\\. ` +
+              `Pass the digits as a string, such as "1796083200137000000", or an ISO 8601 date-time`
+          )
+        );
+      }
+      // A range bound is off by at most 128 ns, which a range can live with.
+      for (const op of ["gt", "gte", "lt", "lte"]) {
+        expect(parseTimeFilterValue("Timestamp", 1796083200137000000, op)).toBe(
+          1796083200136999936n
+        );
+      }
+      // Zero, the unset time, is exact.
+      expect(parseTimeFilterValue("StartTimeUnix", 0, "eq")).toBe(0n);
+      expect(
+        parseTimeFilterValue("Timestamp", "1796083200137000000", "eq")
+      ).toBe(1796083200137000000n);
+    });
+
+    it.each([
+      ["text that is not a time", "kop"],
+      ["an empty string", ""],
+      ["a month that does not exist", "2026-13-01T00:00:00Z"],
+      ["a day that does not exist", "2026-02-30T00:00:00Z"],
+      ["an hour that does not exist", "2026-12-01T24:00:00Z"],
+      ["a negative number spelled as text", "-5"],
+      ["a time zone name", "2026-12-01T00:00:00 UTC"],
+    ])("refuses %s", (_name, value) => {
+      expect(() => parseTimeFilterValue("TimeUnix", value)).toThrow(
+        /"TimeUnix" is a time: .* is not a time value\. Use nanoseconds since the Unix epoch.*or an ISO 8601 date-time/
+      );
+    });
+
+    it("refuses an instant outside the range a time column holds", () => {
+      expect(() => parseTimeFilterValue("Timestamp", -1e18)).toThrow(
+        /outside the range/
+      );
+      expect(() => parseTimeFilterValue("Timestamp", 1e19)).toThrow(
+        /outside the range/
+      );
+      expect(() =>
+        parseTimeFilterValue("Timestamp", "9223372036854775808")
+      ).toThrow(/outside the range/);
+      expect(() =>
+        parseTimeFilterValue("Timestamp", "1969-12-31T23:59:59Z")
+      ).toThrow(/outside the range/);
+      expect(() =>
+        parseTimeFilterValue("Timestamp", "2300-01-01T00:00:00Z")
+      ).toThrow(/outside the range/);
+      expect(parseTimeFilterValue("Timestamp", "9223372036854775807")).toBe(
+        9223372036854775807n
+      );
+    });
+
+    it("offers a range operator only what it takes: a number, or timeDimension", () => {
+      // gt/gte/lt/lte accept a number only; a date-time string there is a
+      // schema error, so the message must not suggest one.
+      for (const op of ["gt", "gte", "lt", "lte"]) {
+        let message = "";
+        try {
+          parseTimeFilterValue("Timestamp", 1796083200, op);
+        } catch (e) {
+          message = e instanceof Error ? e.message : String(e);
+        }
+        expect(message, op).toMatch(
+          /looks like seconds, milliseconds or microseconds\. Convert it to nanoseconds \(seconds × 1e9, milliseconds × 1e6, microseconds × 1e3\); to bound a query by ISO 8601 date-times, use timeDimension\./
+        );
+        expect(message, op).not.toMatch(/pass an ISO 8601 date-time/);
+      }
+      expect(() => parseTimeFilterValue("Timestamp", 1796083200, "eq")).toThrow(
+        /or pass an ISO 8601 date-time such as "2026-12-01T00:00:00\.137Z"/
+      );
+      expect(() => parseTimeFilterValue("Timestamp", Number.NaN, "lt")).toThrow(
+        /not a whole number of nanoseconds\. Use a number of nanoseconds since the Unix epoch.*use timeDimension/
+      );
+    });
+
+    it("refuses a number that is not a whole number of nanoseconds", () => {
+      expect(() => parseTimeFilterValue("Timestamp", Infinity)).toThrow(
+        /not a whole number of nanoseconds/
+      );
+    });
+  });
+
+  it("parseNumericText reads decimal spellings only", () => {
+    expect(parseNumericText("17")).toBe(17);
+    expect(parseNumericText("-1.5")).toBe(-1.5);
+    expect(parseNumericText("+1")).toBe(1);
+    expect(parseNumericText(".5")).toBe(0.5);
+    expect(parseNumericText("1e3")).toBe(1000);
+    for (const junk of ["", " 1", "1 ", "kop", "0x10", "in", "nano", "--inf"]) {
+      expect(parseNumericText(junk), JSON.stringify(junk)).toBeUndefined();
+    }
+  });
+
+  it("parseNumericText reads the values JSON has no number for", () => {
+    // A request cannot carry Infinity or NaN as numbers; these spellings are
+    // the only way to ask for a gauge that reported one.
+    for (const inf of ["inf", "+inf", "Infinity", "INF", "1e999"]) {
+      expect(parseNumericText(inf), inf).toBe(Infinity);
+    }
+    for (const inf of ["-inf", "-Infinity", "-1e999"]) {
+      expect(parseNumericText(inf), inf).toBe(-Infinity);
+    }
+    for (const nan of ["nan", "NaN", "-nan", "+nan"]) {
+      expect(parseNumericText(nan), nan).toBeNaN();
+    }
+  });
+
+  it("parseNumericText refuses a long digit run with a bad end without stalling", () => {
+    // `\d+\.?\d*` split the run in every possible place: quadratic time on
+    // a value the request body is free to make a megabyte long.
+    const started = performance.now();
+    expect(parseNumericText("9".repeat(200_000) + "x")).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("parseIntegerText keeps every digit of an integer and nothing else", () => {
+    expect(parseIntegerText("9007199254740993")).toBe(9007199254740993n);
+    expect(parseIntegerText("-5")).toBe(-5n);
+    expect(parseIntegerText("+5")).toBe(5n);
+    expect(parseIntegerText("007")).toBe(7n);
+    for (const other of ["", "1.0", "1e3", ".5", " 1", "kop"]) {
+      expect(parseIntegerText(other), JSON.stringify(other)).toBeUndefined();
+    }
+  });
+
+  it("parseBooleanText reads true, false, 1 and 0 in any case", () => {
+    expect(parseBooleanText("true")).toBe(true);
+    expect(parseBooleanText("True")).toBe(true);
+    expect(parseBooleanText("1")).toBe(true);
+    expect(parseBooleanText("false")).toBe(false);
+    expect(parseBooleanText("FALSE")).toBe(false);
+    expect(parseBooleanText("0")).toBe(false);
+    for (const junk of ["", "yes", "2", "kop"]) {
+      expect(parseBooleanText(junk), JSON.stringify(junk)).toBeUndefined();
+    }
+  });
+
+  describe("a text column", () => {
+    it("refuses a boolean", () => {
+      refuses(
+        traces({ column: "SpanName", op: "eq", value: true }),
+        /"SpanName" holds text and cannot be compared to the boolean true; use a string value/
+      );
+      refuses(
+        logs({ column: "Body", op: "neq", value: false }),
+        /"Body" holds text/
+      );
+      refuses(
+        metrics("Sum", {
+          column: "AggregationTemporality",
+          op: "eq",
+          value: true,
+        }),
+        /"AggregationTemporality" holds text/
+      );
+    });
+
+    it("accepts strings and text patterns", () => {
+      accepts(traces({ column: "SpanName", op: "eq", value: "true" }));
+      accepts(traces({ column: "SpanName", op: "contains", value: "1" }));
+      accepts(traces({ column: "SpanName", op: "in", values: ["a", "b"] }));
+      accepts(
+        metrics("Sum", {
+          column: "AggregationTemporality",
+          op: "eq",
+          value: "AGGREGATION_TEMPORALITY_DELTA",
+        })
+      );
+      accepts(
+        metrics("Sum", {
+          column: "AggregationTemporality",
+          op: "contains",
+          value: "DELTA",
+        })
+      );
+    });
+  });
+
+  describe("a numeric column", () => {
+    it.each(["contains", "notContains", "startsWith", "endsWith"])(
+      "refuses %s",
+      (op) => {
+        refuses(
+          traces({ column: "Duration", op, value: "1" }),
+          new RegExp(
+            `"Duration" holds numbers, and "${op}" matches text; compare it with eq, neq, gt, gte, lt, lte, in or notIn`
+          )
+        );
+      }
+    );
+
+    it("refuses a string that does not spell a number", () => {
+      refuses(
+        traces({ column: "Duration", op: "eq", value: "kop" }),
+        /"Duration" holds numbers: "kop" is not a number/
+      );
+      refuses(
+        logs({ column: "SeverityNumber", op: "neq", value: "ERROR" }),
+        /"SeverityNumber" holds numbers: "ERROR" is not a number/
+      );
+      refuses(
+        metrics("Gauge", { column: "Value", op: "in", values: ["1", "x"] }),
+        /"Value" holds numbers: "x" is not a number/
+      );
+      refuses(
+        metrics("Gauge", { column: "Value", op: "notIn", values: [""] }),
+        /"Value" holds numbers: "" is not a number/
+      );
+    });
+
+    it("accepts numbers and strings that spell one", () => {
+      accepts(traces({ column: "Duration", op: "eq", value: "1500" }));
+      accepts(traces({ column: "Duration", op: "eq", value: "1.5" }));
+      accepts(traces({ column: "Duration", op: "gt", value: 5 }));
+      accepts(
+        logs({ column: "SeverityNumber", op: "in", values: ["9", "17"] })
+      );
+      accepts(logs({ column: "SeverityNumber", op: "in", values: [9, 17] }));
+      accepts(metrics("Gauge", { column: "Value", op: "neq", value: "-1e3" }));
+    });
+  });
+
+  describe("a boolean column", () => {
+    it("refuses a text pattern and a string that is neither true nor false", () => {
+      refuses(
+        metrics("Sum", { column: "IsMonotonic", op: "contains", value: "t" }),
+        /"IsMonotonic" holds true or false, and "contains" matches text/
+      );
+      refuses(
+        metrics("Sum", { column: "IsMonotonic", op: "eq", value: "kop" }),
+        /"IsMonotonic" holds true or false: "kop" is neither\. Use true or false/
+      );
+      refuses(
+        metrics("Sum", { column: "IsMonotonic", op: "in", values: ["1", "2"] }),
+        /"IsMonotonic" holds true or false: "2" is neither/
+      );
+    });
+
+    it("accepts booleans, 0 and 1, and their spellings", () => {
+      accepts(metrics("Sum", { column: "IsMonotonic", op: "eq", value: true }));
+      accepts(metrics("Sum", { column: "IsMonotonic", op: "eq", value: 1 }));
+      accepts(
+        metrics("Sum", { column: "IsMonotonic", op: "eq", value: "true" })
+      );
+      accepts(
+        metrics("Sum", { column: "IsMonotonic", op: "neq", value: "False" })
+      );
+      accepts(
+        metrics("Sum", { column: "IsMonotonic", op: "in", values: ["0", "1"] })
+      );
+    });
+  });
+
+  describe("a time column", () => {
+    it("refuses a text pattern and a boolean", () => {
+      refuses(
+        traces({ column: "Timestamp", op: "contains", value: "2026" }),
+        /"Timestamp" is a time, and "contains" matches text/
+      );
+      refuses(
+        logs({ column: "Timestamp", op: "eq", value: true }),
+        /"Timestamp" is a time and cannot be compared to the boolean true/
+      );
+    });
+
+    it("refuses a value that is not an instant, wherever it sits", () => {
+      refuses(
+        traces({ column: "Timestamp", op: "eq", value: "kop" }),
+        /"Timestamp" is a time: "kop" is not a time value/
+      );
+      refuses(
+        metrics("Gauge", { column: "TimeUnix", op: "gte", value: 1796083200 }),
+        /looks like seconds, milliseconds or microseconds/
+      );
+      refuses(
+        traces({ column: "Timestamp", op: "gte", value: 1796083390000000 }),
+        /1796083390000000 looks like seconds, milliseconds or microseconds/
+      );
+      refuses(
+        metrics("Gauge", {
+          column: "StartTimeUnix",
+          op: "in",
+          values: ["2026-12-01T00:00:00Z", "yesterday"],
+        }),
+        /"StartTimeUnix" is a time: "yesterday" is not a time value/
+      );
+      refuses(
+        raw("traces", [
+          {
+            or: [
+              { column: "SpanName", op: "eq", value: "a" },
+              { and: [{ column: "Timestamp", op: "lt", value: 5 }] },
+            ],
+          },
+        ]),
+        /looks like seconds, milliseconds or microseconds/
+      );
+    });
+
+    it("refuses a number on an exact match and says to send the digits as text", () => {
+      refuses(
+        traces({ column: "Timestamp", op: "eq", value: 1796083200137000000 }),
+        /"eq" matches it to the nanosecond, which a JSON number cannot carry.*Pass the digits as a string/
+      );
+      refuses(
+        metrics("Sum", {
+          column: "TimeUnix",
+          op: "notIn",
+          values: [1796083200137000000, 1796083219137000000],
+        }),
+        /"notIn" matches it to the nanosecond/
+      );
+    });
+
+    it("accepts nanoseconds and ISO 8601 date-times", () => {
+      accepts(
+        traces({ column: "Timestamp", op: "gte", value: 1796083200137000000 })
+      );
+      accepts(
+        traces({ column: "Timestamp", op: "eq", value: "1796083200137000000" })
+      );
+      accepts(
+        logs({
+          column: "Timestamp",
+          op: "eq",
+          value: "2026-12-01T00:00:00.137Z",
+        })
+      );
+      accepts(
+        metrics("Sum", {
+          column: "TimeUnix",
+          op: "in",
+          values: ["1796083200137000000", "2026-12-01T00:00:19.137Z"],
+        })
+      );
+      accepts(metrics("Sum", { column: "StartTimeUnix", op: "gt", value: 0 }));
+      accepts(metrics("Sum", { column: "StartTimeUnix", op: "eq", value: 0 }));
+    });
+  });
+
+  describe("a list column", () => {
+    it("refuses a comparison of single values", () => {
+      refuses(
+        metrics("Histogram", {
+          column: "ExplicitBounds",
+          op: "contains",
+          value: "1",
+        }),
+        /"ExplicitBounds" holds a list of values, and "contains" compares single values; compare the whole list with eq or neq \(a string such as "\[0\.5,0\.99\]"\), or use isNull \/ isNotNull/
+      );
+      refuses(
+        metrics("Summary", {
+          column: "ValueAtQuantiles.Value",
+          op: "in",
+          values: ["1"],
+        }),
+        /"ValueAtQuantiles\.Value" holds a list of values, and "in" compares single values/
+      );
+      refuses(
+        metrics("Histogram", {
+          column: "BucketCounts",
+          op: "startsWith",
+          value: "[19",
+        }),
+        /"BucketCounts" holds a list of values, and "startsWith" compares single values.*"\[19,29,10,4\]"/
+      );
+      // A number is refused by the older rule for non-numeric columns.
+      refuses(
+        metrics("Histogram", { column: "BucketCounts", op: "gt", value: 1 }),
+        /"BucketCounts" is not numeric/
+      );
+    });
+
+    it("compares the whole list with eq or neq", () => {
+      accepts(
+        metrics("Histogram", {
+          column: "ExplicitBounds",
+          op: "eq",
+          value: "[10,50,100]",
+        })
+      );
+      accepts(
+        metrics("Histogram", {
+          column: "BucketCounts",
+          op: "neq",
+          value: "[19, 29, 10, 4]",
+        })
+      );
+      accepts(
+        metrics("Summary", {
+          column: "ValueAtQuantiles.Quantile",
+          op: "eq",
+          value: "[0.5,0.99]",
+        })
+      );
+    });
+
+    it("refuses a value that is not a list the column can hold", () => {
+      refuses(
+        metrics("Histogram", {
+          column: "ExplicitBounds",
+          op: "eq",
+          value: "kop",
+        }),
+        /"ExplicitBounds" holds a list of numbers: "kop" is not one\. Write the whole list as a string, such as "\[0\.5,0\.99\]"/
+      );
+      refuses(
+        metrics("Histogram", {
+          column: "ExplicitBounds",
+          op: "eq",
+          value: true,
+        }),
+        /"ExplicitBounds" holds a list of numbers: true is not one/
+      );
+      refuses(
+        metrics("Histogram", {
+          column: "BucketCounts",
+          op: "eq",
+          value: "[1.5]",
+        }),
+        /"BucketCounts" holds a list of whole numbers: "\[1\.5\]" is not one\. Write the whole list as a string, such as "\[19,29,10,4\]"/
+      );
+    });
+
+    it("isListFilterLiteral takes what ClickHouse reads into the column", () => {
+      for (const ok of [
+        "[]",
+        "[ ]",
+        "[10,50,100]",
+        "[10, 50 ,100 ]",
+        "[-1.5e3]",
+        "[0.5,0.99]",
+      ]) {
+        expect(isListFilterLiteral("ExplicitBounds", ok), ok).toBe(true);
+      }
+      for (const ok of [
+        "[]",
+        "[0]",
+        "[19,29,10,4]",
+        "[ 19, 29 ]",
+        "[99999999999999999999]",
+      ]) {
+        expect(isListFilterLiteral("BucketCounts", ok), ok).toBe(true);
+      }
+      // Each of these reaches ClickHouse as an array it cannot read.
+      for (const bad of [
+        "",
+        "kop",
+        "10,50",
+        "[1,2",
+        "[1,]",
+        " [1]",
+        "[1] ",
+        "[+1]",
+        "[.5]",
+        "[1.]",
+        "[007]",
+        "[inf]",
+        "[null]",
+        '["a"]',
+        "[[1]]",
+        "[1;2]",
+        "[1\n]",
+      ]) {
+        expect(
+          isListFilterLiteral("ExplicitBounds", bad),
+          JSON.stringify(bad)
+        ).toBe(false);
+      }
+      for (const bad of ["[1.0]", "[1e1]", "[-1]", "[00]", "[007]"]) {
+        expect(isListFilterLiteral("BucketCounts", bad), bad).toBe(false);
+      }
+      expect(isListFilterLiteral("Duration", "[1]")).toBe(false);
+      // Linear in the length of the list.
+      const started = performance.now();
+      expect(
+        isListFilterLiteral("ExplicitBounds", "[" + "1,".repeat(200_000) + "x]")
+      ).toBe(false);
+      expect(performance.now() - started).toBeLessThan(1000);
+    });
+
+    it("accepts a null check", () => {
+      accepts(
+        metrics("Histogram", { column: "BucketCounts", op: "isNotNull" })
+      );
+    });
+  });
+
+  it("leaves attributes alone: their values are text the backends coerce", () => {
+    const attr = { container: "SpanAttributes", key: "http.route" };
+    accepts(traces({ column: attr, op: "eq", value: true }));
+    accepts(traces({ column: attr, op: "contains", value: "1" }));
+    accepts(traces({ column: attr, op: "gt", value: 5 }));
+    accepts(traces({ column: "service.name", op: "eq", value: true }));
+    accepts(traces({ column: "service.name", op: "eq", value: 5 }));
+  });
+
+  it("keeps the null checks of every kind of column", () => {
+    for (const column of ["SpanName", "Duration", "Timestamp"]) {
+      accepts(traces({ column, op: "isNull" }));
+      accepts(traces({ column, op: "isNotNull" }));
+    }
+  });
+});
+
+describe("a measure alias cannot repeat another key of the result row (KOP-235)", () => {
+  const agg = (over: object): KopaiQuery =>
+    asTestQuery({
+      signal: "traces",
+      mode: "aggregate",
+      timeDimension: tdRelative,
+      output: { type: "summary" },
+      measures: [{ op: "COUNT", as: "c" }],
+      ...over,
+    });
+
+  it("refuses an alias that is also a dimension", () => {
+    const q = agg({
+      dimensions: ["SpanName"],
+      measures: [{ op: "COUNT", as: "SpanName" }],
+    });
+    expect(() => validateKopaiQuery(q)).toThrow(KopaiQueryValidationError);
+    expect(() => validateKopaiQuery(q)).toThrow(
+      /Measure alias "SpanName" is also a dimension of this query.*rename the measure/
+    );
+  });
+
+  it("refuses an alias that is the pinned MetricType dimension", () => {
+    const q = asTestQuery({
+      signal: "metrics",
+      mode: "aggregate",
+      timeDimension: tdRelative,
+      output: { type: "summary" },
+      filters: [{ column: "MetricType", op: "eq", value: "Gauge" }],
+      dimensions: ["MetricType"],
+      measures: [{ op: "COUNT", as: "MetricType" }],
+    });
+    expect(() => validateKopaiQuery(q)).toThrow(
+      /Measure alias "MetricType" is also a dimension/
+    );
+  });
+
+  it("refuses bucket_start in a time series and allows it in a summary", () => {
+    const measures = [{ op: "COUNT", as: "bucket_start" }];
+    expect(() =>
+      validateKopaiQuery(
+        agg({ measures, output: { type: "timeSeries", granularity: "5m" } })
+      )
+    ).toThrow(/Measure alias "bucket_start" is the key a time series gives/);
+    expect(() => validateKopaiQuery(agg({ measures }))).not.toThrow();
+  });
+
+  it("allows an alias that names a column the row does not carry", () => {
+    expect(() =>
+      validateKopaiQuery(
+        agg({
+          dimensions: ["SpanName"],
+          measures: [{ op: "SUM", column: "Duration", as: "Duration" }],
+        })
+      )
+    ).not.toThrow();
   });
 });

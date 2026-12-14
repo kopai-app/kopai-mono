@@ -1026,6 +1026,566 @@ describe("MetricType outside the pinning filter (KOP-235)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// A query is answered or refused, never left for the database to reject
+// (KOP-235)
+//
+// ClickHouse checks types before it reads a row, so the three seeded rows are
+// enough: a filter or alias compiled the wrong way fails here whatever the
+// data. "Refused" is a KopaiQueryValidationError, which reaches the caller as
+// a 400 that names the fix; anything else thrown is the server error these
+// tests exist to keep out.
+// ---------------------------------------------------------------------------
+async function answeredOrRefused(
+  label: string,
+  query: unknown
+): Promise<"answered" | "refused"> {
+  const parsed = kopaiQuery.KopaiQuery.safeParse(query);
+  if (!parsed.success) return "refused";
+  try {
+    await ds.query({ ...parsed.data, requestContext: requestContext() });
+    return "answered";
+  } catch (e) {
+    if (e instanceof kopaiQueryCompiler.KopaiQueryValidationError) {
+      return "refused";
+    }
+    throw new Error(
+      `${label}: reached ClickHouse and failed: ${e instanceof Error ? e.message : String(e)}`,
+      { cause: e }
+    );
+  }
+}
+
+const SPAN_1_NS = 1704067201000000000; // 2024-01-01T00:00:01Z, span-001
+
+describe("every filter shape on every structural column (KOP-235)", () => {
+  const SCALARS = [
+    "1",
+    "1.5",
+    "-1",
+    "kop",
+    "",
+    "true",
+    "inf",
+    "-inf",
+    "nan",
+    "1e999",
+    "[]",
+    "[10,50,100]",
+    "[19, 29, 10, 4]",
+    "[0.5,0.99]",
+    "[1.5",
+    "18446744073709551616",
+    1704067201000000,
+    "2024-01-01T00:00:01Z",
+    "2024-01-01 00:00:01",
+    "1704067201000000000",
+    "AGGREGATION_TEMPORALITY_DELTA",
+    true,
+    false,
+    0,
+    1,
+    1.5,
+    -1,
+    1704067201,
+    SPAN_1_NS,
+  ];
+  const LISTS = [
+    ["1", "2"],
+    ["kop"],
+    ["true", "false"],
+    ["2024-01-01T00:00:01Z", "1704067202000000000"],
+    [1, 2],
+    [SPAN_1_NS],
+  ];
+  const leaves = (column: string): object[] => [
+    ...["eq", "neq"].flatMap((op) =>
+      SCALARS.map((value) => ({ column, op, value }))
+    ),
+    ...["contains", "notContains", "startsWith", "endsWith"].map((op) => ({
+      column,
+      op,
+      value: "1",
+    })),
+    ...["gt", "gte", "lt", "lte"].flatMap((op) =>
+      [0, 1, 1.5, 1704067201, SPAN_1_NS].map((value) => ({ column, op, value }))
+    ),
+    ...["in", "notIn"].flatMap((op) =>
+      LISTS.map((values) => ({ column, op, values }))
+    ),
+  ];
+
+  async function runFilterShapes(
+    signal: "traces" | "logs" | "metrics",
+    columns: readonly string[],
+    pin: readonly object[] = []
+  ) {
+    const outcomes = { answered: 0, refused: 0 };
+    for (const column of columns) {
+      for (const leaf of leaves(column)) {
+        for (const mode of ["raw", "aggregate"] as const) {
+          const outcome = await answeredOrRefused(
+            `${signal} ${mode} ${JSON.stringify(leaf)}`,
+            {
+              signal,
+              mode,
+              timeDimension: relativeWindow(),
+              filters: [...pin, leaf],
+              ...(mode === "aggregate"
+                ? {
+                    measures: [{ op: "COUNT", as: "n" }],
+                    output: { type: "summary" },
+                  }
+                : {}),
+            }
+          );
+          outcomes[outcome]++;
+        }
+      }
+    }
+    // Both happen on every signal: text columns answer, typed ones refuse junk.
+    expect(outcomes.answered).toBeGreaterThan(0);
+    expect(outcomes.refused).toBeGreaterThan(0);
+  }
+
+  it("traces", async () => {
+    await runFilterShapes("traces", [
+      ...kopaiQueryCompiler.allStructuralColumns("traces"),
+      "service.name",
+      "host.name",
+    ]);
+  }, 120_000);
+
+  it("logs", async () => {
+    await runFilterShapes("logs", [
+      ...kopaiQueryCompiler.allStructuralColumns("logs"),
+      "service.name",
+    ]);
+  }, 120_000);
+
+  it.each(METRIC_TYPES)(
+    "metrics, %s",
+    async (metricType) => {
+      const columns = [
+        ...kopaiQuery.METRIC_STRUCTURAL_COLUMNS_BY_TYPE[metricType],
+      ].filter((c) => c !== "MetricType");
+      await runFilterShapes(
+        "metrics",
+        [...columns, "service.name"],
+        [{ column: "MetricType", op: "eq", value: metricType }]
+      );
+    },
+    120_000
+  );
+});
+
+describe("filter values are read for the column they are compared to (KOP-235)", () => {
+  const spans = async (filters: kopaiQueryNs.TraceRawQuery["filters"]) => {
+    const result = await ds.queryTracesRaw({
+      signal: "traces",
+      mode: "raw",
+      filters,
+      timeDimension: relativeWindow(),
+      requestContext: requestContext(),
+    });
+    return result.data.map((r) => r.SpanId).sort();
+  };
+
+  it("a time column takes nanoseconds, as a number or a digit string", async () => {
+    // DateTime64 against a Float64 of nanoseconds overflowed (code 407).
+    expect(
+      await spans([{ column: "Timestamp", op: "gte", value: SPAN_1_NS + 1e9 }])
+    ).toEqual(["span-002", "span-003"]);
+    expect(
+      await spans([{ column: "Timestamp", op: "lt", value: SPAN_1_NS + 1e9 }])
+    ).toEqual(["span-001"]);
+    expect(
+      await spans([
+        { column: "Timestamp", op: "eq", value: "1704067202000000000" },
+      ])
+    ).toEqual(["span-002"]);
+    expect(
+      await spans([
+        { column: "Timestamp", op: "neq", value: "1704067202000000000" },
+      ])
+    ).toEqual(["span-001", "span-003"]);
+  });
+
+  it("a time column takes an ISO 8601 date-time", async () => {
+    // ClickHouse would not read '…T00:00:02Z' into a DateTime64 (code 53).
+    expect(
+      await spans([
+        { column: "Timestamp", op: "eq", value: "2024-01-01T00:00:02Z" },
+      ])
+    ).toEqual(["span-002"]);
+    expect(
+      await spans([
+        { column: "Timestamp", op: "eq", value: "2024-01-01T01:00:02+01:00" },
+      ])
+    ).toEqual(["span-002"]);
+    expect(
+      await spans([
+        {
+          column: "Timestamp",
+          op: "in",
+          values: ["2024-01-01T00:00:01.000Z", "1704067203000000000"],
+        },
+      ])
+    ).toEqual(["span-001", "span-003"]);
+    expect(
+      await spans([
+        { column: "Timestamp", op: "notIn", values: [String(SPAN_1_NS)] },
+      ])
+    ).toEqual(["span-002", "span-003"]);
+  });
+
+  it("the form ClickHouse already read still names the same instant", async () => {
+    expect(
+      await spans([
+        { column: "Timestamp", op: "eq", value: "2024-01-01 00:00:02.000" },
+      ])
+    ).toEqual(["span-002"]);
+  });
+
+  it("a numeric column takes a string that spells a number", async () => {
+    expect(
+      await spans([{ column: "Duration", op: "eq", value: "5000000" }])
+    ).toEqual(["span-001"]);
+    // "1.5", "-1" and "5e6" could not be read into a UInt64 (code 53).
+    expect(
+      await spans([{ column: "Duration", op: "eq", value: "1.5" }])
+    ).toEqual([]);
+    expect(
+      await spans([{ column: "Duration", op: "neq", value: "-1" }])
+    ).toEqual(["span-001", "span-002", "span-003"]);
+    expect(
+      await spans([
+        { column: "Duration", op: "in", values: ["5e6", "2000000"] },
+      ])
+    ).toEqual(["span-001", "span-002"]);
+    expect(
+      await spans([
+        { column: "Duration", op: "notIn", values: ["5000000", "-1", "1.5"] },
+      ])
+    ).toEqual(["span-002", "span-003"]);
+  });
+
+  it("an integer string is compared by value, whatever the column's width", async () => {
+    // Read into the column's own type, "005000000" was refused (code 53) and
+    // 2^64 wrapped round to 0.
+    expect(
+      await spans([{ column: "Duration", op: "eq", value: "005000000" }])
+    ).toEqual(["span-001"]);
+    expect(
+      await spans([
+        { column: "Duration", op: "eq", value: "18446744073709551616" },
+      ])
+    ).toEqual([]);
+    expect(await spans([{ column: "Duration", op: "gt", value: -1 }])).toEqual([
+      "span-001",
+      "span-002",
+      "span-003",
+    ]);
+    expect(
+      await spans([{ column: "Duration", op: "neq", value: "-5000000" }])
+    ).toEqual(["span-001", "span-002", "span-003"]);
+  });
+
+  it("service.name takes a boolean or a number, though a text column holds it", async () => {
+    // The String column against a Bool or a Float64 had no common type (386).
+    const all = ["span-001", "span-002", "span-003"];
+    expect(
+      await spans([{ column: "service.name", op: "eq", value: true }])
+    ).toEqual([]);
+    expect(
+      await spans([{ column: "service.name", op: "neq", value: true }])
+    ).toEqual(all);
+    expect(
+      await spans([{ column: "service.name", op: "eq", value: 5 }])
+    ).toEqual([]);
+    expect(
+      await spans([{ column: "service.name", op: "neq", value: 5 }])
+    ).toEqual(all);
+    expect(
+      await spans([{ column: "service.name", op: "gt", value: 5 }])
+    ).toEqual([]);
+    expect(
+      await spans([{ column: "service.name", op: "eq", value: "user-service" }])
+    ).toEqual(["span-001", "span-002"]);
+  });
+
+  it("service.name keeps what it did as a text column", async () => {
+    // No service is named 5: notIn keeps every row, as it always has.
+    expect(
+      await spans([{ column: "service.name", op: "notIn", values: [5] }])
+    ).toEqual(["span-001", "span-002", "span-003"]);
+    expect(
+      await spans([{ column: "service.name", op: "in", values: [5] }])
+    ).toEqual([]);
+    const result = await ds.queryTracesAggregate({
+      signal: "traces",
+      mode: "aggregate",
+      measures: [
+        { op: "MIN", column: "service.name", as: "lo" },
+        { op: "MAX", column: "service.name", as: "hi" },
+        { op: "SUM", column: "service.name", as: "total" },
+        { op: "COUNT_DISTINCT", column: "service.name", as: "services" },
+      ],
+      timeDimension: relativeWindow(),
+      output: { type: "summary" },
+      requestContext: requestContext(),
+    });
+    expect(result.data[0]?.lo).toBe("order-service");
+    expect(result.data[0]?.hi).toBe("user-service");
+    // sum() of a String was an error (code 43); it is the null any other
+    // attribute that is not a number gives.
+    expect(result.data[0]?.total).toBeNull();
+    expect(Number(result.data[0]?.services)).toBe(2);
+  });
+
+  it("a numeric column takes inf and nan, which JSON has no number for", async () => {
+    expect(
+      await spans([{ column: "Duration", op: "eq", value: "inf" }])
+    ).toEqual([]);
+    expect(
+      await spans([{ column: "Duration", op: "neq", value: "-inf" }])
+    ).toEqual(["span-001", "span-002", "span-003"]);
+    expect(
+      await spans([{ column: "Duration", op: "lt", value: 1e30 }])
+    ).toEqual(["span-001", "span-002", "span-003"]);
+    expect(
+      await spans([
+        { column: "Duration", op: "in", values: ["nan", "5000000"] },
+      ])
+    ).toEqual(["span-001"]);
+  });
+
+  it("refuses a time value in microseconds, and a number on an exact time match", async () => {
+    await expect(
+      spans([{ column: "Timestamp", op: "gte", value: 1704067201000000 }])
+    ).rejects.toThrow(/looks like seconds, milliseconds or microseconds/);
+    await expect(
+      spans([{ column: "Timestamp", op: "eq", value: SPAN_1_NS }])
+    ).rejects.toThrow(
+      /matches it to the nanosecond.*Pass the digits as a string/
+    );
+  });
+
+  const sumPoints = async (
+    filter: NonNullable<kopaiQueryNs.MetricAggregateQuery["filters"]>[number]
+  ) => {
+    const result = await ds.queryMetricsAggregate({
+      signal: "metrics",
+      mode: "aggregate",
+      measures: [{ op: "COUNT", as: "n" }],
+      filters: [{ column: "MetricType", op: "eq", value: "Sum" }, filter],
+      timeDimension: relativeWindow(),
+      output: { type: "summary" },
+      requestContext: requestContext(),
+    });
+    return Number(result.data[0]?.n ?? 0);
+  };
+
+  it("AggregationTemporality is filtered by the name rows show", async () => {
+    // Stored as an Int32, so the name could not be read into it (code 53).
+    const column = "AggregationTemporality";
+    expect(
+      await sumPoints({
+        column,
+        op: "eq",
+        value: "AGGREGATION_TEMPORALITY_CUMULATIVE",
+      })
+    ).toBe(1);
+    expect(
+      await sumPoints({
+        column,
+        op: "eq",
+        value: "AGGREGATION_TEMPORALITY_DELTA",
+      })
+    ).toBe(0);
+    expect(
+      await sumPoints({
+        column,
+        op: "neq",
+        value: "AGGREGATION_TEMPORALITY_DELTA",
+      })
+    ).toBe(1);
+    expect(
+      await sumPoints({
+        column,
+        op: "in",
+        values: [
+          "AGGREGATION_TEMPORALITY_DELTA",
+          "AGGREGATION_TEMPORALITY_CUMULATIVE",
+        ],
+      })
+    ).toBe(1);
+    expect(await sumPoints({ column, op: "contains", value: "cumul" })).toBe(1);
+    expect(await sumPoints({ column, op: "endsWith", value: "_DELTA" })).toBe(
+      0
+    );
+    // The stored number, spelled as text, is what worked before and still does.
+    expect(await sumPoints({ column, op: "eq", value: "2" })).toBe(1);
+    expect(await sumPoints({ column, op: "eq", value: "no such name" })).toBe(
+      0
+    );
+  });
+
+  it("IsMonotonic takes true and false however they are spelled", async () => {
+    const column = "IsMonotonic";
+    expect(await sumPoints({ column, op: "eq", value: true })).toBe(1);
+    expect(await sumPoints({ column, op: "eq", value: "TRUE" })).toBe(1);
+    expect(await sumPoints({ column, op: "eq", value: "1" })).toBe(1);
+    expect(await sumPoints({ column, op: "eq", value: "false" })).toBe(0);
+    expect(await sumPoints({ column, op: "in", values: ["0", "1"] })).toBe(1);
+    expect(await sumPoints({ column, op: "notIn", values: ["True"] })).toBe(0);
+  });
+});
+
+describe("a measure alias that names a stored column (KOP-235)", () => {
+  // ClickHouse reads a name as a SELECT alias before a column. An alias the
+  // rest of the query also reads as a column used to fail with
+  // ILLEGAL_AGGREGATION, MULTIPLE_EXPRESSIONS_FOR_ALIAS or
+  // ILLEGAL_TYPE_OF_ARGUMENT.
+  const base = {
+    signal: "traces" as const,
+    mode: "aggregate" as const,
+    timeDimension: relativeWindow(),
+    output: { type: "summary" as const },
+  };
+
+  it("every structural column name, as an alias, is answered or refused", async () => {
+    const outcomes = { answered: 0, refused: 0 };
+    const columns = [
+      ...kopaiQueryCompiler.allStructuralColumns("traces"),
+      "ServiceName",
+      "SpanAttributes",
+      "ResourceAttributes",
+      "bucket_start",
+    ];
+    for (const as of columns) {
+      const variants: object[] = [
+        { measures: [{ op: "COUNT", as }] },
+        {
+          measures: [{ op: "COUNT", as }],
+          output: { type: "timeSeries", granularity: "1h" },
+        },
+        {
+          measures: [{ op: "COUNT", as }],
+          filters: [{ column: "SpanName", op: "isNotNull" }],
+        },
+        {
+          measures: [{ op: "COUNT", as }],
+          filters: [{ column: "Duration", op: "gt", value: 0 }],
+        },
+        {
+          measures: [{ op: "COUNT", as }],
+          filters: [
+            { column: "service.name", op: "eq", value: "user-service" },
+          ],
+        },
+        {
+          measures: [{ op: "COUNT", as }],
+          filters: [
+            {
+              column: { container: "SpanAttributes", key: "http.method" },
+              op: "isNotNull",
+            },
+          ],
+        },
+        { measures: [{ op: "COUNT", as }], dimensions: ["SpanName"] },
+        { measures: [{ op: "COUNT", as }], dimensions: ["service.name"] },
+        { measures: [{ op: "COUNT", as }], dimensions: ["host.name"] },
+        {
+          measures: [
+            { op: "COUNT", as },
+            { op: "P95", column: "Duration", as: "p" },
+          ],
+        },
+        {
+          measures: [
+            { op: "ERROR_RATE", as: "e" },
+            { op: "COUNT", as },
+          ],
+        },
+        {
+          measures: [{ op: "COUNT", as }],
+          havings: [{ measure: as, op: "gte", value: 0 }],
+          orderBy: [{ type: "measure", alias: as, direction: "desc" }],
+        },
+      ];
+      for (const variant of variants) {
+        const outcome = await answeredOrRefused(
+          `alias ${as} ${JSON.stringify(variant)}`,
+          { ...base, ...variant }
+        );
+        outcomes[outcome]++;
+      }
+    }
+    expect(outcomes.answered).toBeGreaterThan(0);
+    expect(outcomes.refused).toBeGreaterThan(0);
+  }, 120_000);
+
+  it("refuses an alias that a filter, the time window or another measure reads", async () => {
+    const refused = async (over: object, where: RegExp) => {
+      const q = kopaiQuery.KopaiQuery.parse({ ...base, ...over });
+      const run = ds.query({ ...q, requestContext: requestContext() });
+      await expect(run).rejects.toBeInstanceOf(
+        kopaiQueryCompiler.KopaiQueryValidationError
+      );
+      await expect(run).rejects.toThrow(where);
+    };
+    await refused(
+      {
+        measures: [{ op: "COUNT", as: "Duration" }],
+        filters: [{ column: "Duration", op: "gt", value: 5 }],
+      },
+      /Measure alias "Duration" is also the name of a stored column that a filter reads.*rename the measure/
+    );
+    await refused(
+      { measures: [{ op: "COUNT", as: "Timestamp" }] },
+      /Measure alias "Timestamp" is also the name of a stored column that the time window reads/
+    );
+    await refused(
+      {
+        measures: [
+          { op: "SUM", column: "Duration", as: "total" },
+          { op: "COUNT", as: "Duration" },
+        ],
+      },
+      /Measure alias "Duration" is also the name of a stored column that another measure reads/
+    );
+    await refused(
+      {
+        measures: [{ op: "COUNT", as: "ServiceName" }],
+        dimensions: ["service.name"],
+      },
+      /Measure alias "ServiceName" is also the name of a stored column that a dimension reads/
+    );
+  });
+
+  it("keeps an alias that names the column the measure itself reads", async () => {
+    const result = await ds.queryTracesAggregate({
+      ...base,
+      measures: [{ op: "SUM", column: "Duration", as: "Duration" }],
+      havings: [{ measure: "Duration", op: "gt", value: 0 }],
+      orderBy: [{ type: "measure", alias: "Duration", direction: "desc" }],
+      requestContext: requestContext(),
+    });
+    expect(Number(result.data[0]?.Duration)).toBe(22_000_000);
+  });
+
+  it("keeps an alias that names a column the query does not read", async () => {
+    const result = await ds.queryTracesAggregate({
+      ...base,
+      measures: [{ op: "COUNT", as: "SpanName" }],
+      filters: [{ column: "Duration", op: "isNotNull" }],
+      requestContext: requestContext(),
+    });
+    expect(Number(result.data[0]?.SpanName)).toBe(3);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Cross-checks: existing `query()` still works post-rewire and delegates
 // to the same narrow methods.
 // ---------------------------------------------------------------------------
