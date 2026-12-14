@@ -12,9 +12,9 @@ npx @kopai/cli <command>
 
 ## Configuration
 
-**Default:** `https://api.kopai.app/v2` (hosted Kopai instance, requires auth)
+**Default:** `http://localhost:8000`, local Kopai (`@kopai/app`). No token needed.
 
-Run `kopai login` to save a token, or pass `--token` on each call. For local development against `@kopai/app`, override with `--url http://localhost:8000` (no auth required).
+`kopai login` saves a token and the address `https://api.kopai.app/v2` to `.kopairc` in the current folder. After that, the CLI reads from Kopai Cloud when you run it in that folder. `kopai login --global` writes `~/.kopairc` instead, which covers folders that have no `.kopairc` of their own. `--url` overrides both the default address and the one saved in `.kopairc`.
 
 To persist configuration, create `.kopairc` in current or home directory:
 

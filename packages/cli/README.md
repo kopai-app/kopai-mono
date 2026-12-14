@@ -35,7 +35,7 @@ kopai logs search --service my-api --limit 20
 kopai metrics discover
 ```
 
-By default connects to `https://api.kopai.app/v2`, which requires authentication — run `kopai login` to save a token to `.kopairc` (or pass `--token` on each call) before querying. For local development against `@kopai/app`, override with `--url http://localhost:8000` or save it to `.kopairc`.
+With no `--url` and no `.kopairc`, the CLI connects to local Kopai (`@kopai/app`) at `http://localhost:8000` and needs no token. `kopai login` saves a token and the address `https://api.kopai.app/v2` to `.kopairc` in the current folder. After that, the CLI reads from Kopai Cloud when you run it in that folder. `kopai login --global` writes `~/.kopairc` instead, which covers folders that have no `.kopairc` of their own. `--url` overrides both the default address and the one saved in `.kopairc`.
 
 ## Configuration
 
