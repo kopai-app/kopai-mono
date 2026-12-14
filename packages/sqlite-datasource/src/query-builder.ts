@@ -252,6 +252,9 @@ function buildFilter(signal: Signal, f: AnyFilterExpr): SqlFragment {
 
   const col = columnSqlExpr(signal, f.column);
 
+  const typed = buildTypedColumnFilter(signal, f, col);
+  if (typed !== null) return typed;
+
   switch (f.op) {
     case "isNull":
       // Treat empty string as null to match ClickHouse's empty(), which can't
@@ -340,6 +343,73 @@ function buildFilter(signal: Signal, f: AnyFilterExpr): SqlFragment {
         params: [...expr.params, ...f.values],
       };
     }
+  }
+}
+
+// A filter on a structural column whose value has to be read for the kind of
+// column it is compared to, or null when the generic compilation above fits.
+// The validator has already refused a value the column cannot hold. A time
+// column is an INTEGER of nanoseconds, so an ISO date-time has to become that
+// number; IsMonotonic is 0 or 1, so "true" has to become 1; and a number
+// spelled as a string is bound as the number. Mirrors the ClickHouse
+// backend's compileTypedColumnFilter, so a value means the same on both.
+function buildTypedColumnFilter(
+  signal: Signal,
+  f: Exclude<AnyFilterExpr, { and: unknown } | { or: unknown }>,
+  col: SqlFragment
+): SqlFragment | null {
+  if (typeof f.column !== "string") return null;
+  const column = f.column;
+  const kind = kopaiQueryCompiler.structuralColumnKind(signal, column);
+  if (kind !== "time" && kind !== "number" && kind !== "boolean") return null;
+
+  const convert = (v: string | number | boolean): SqlParam => {
+    if (kind === "time") {
+      if (typeof v === "boolean") {
+        throw new kopaiQueryCompiler.KopaiQueryValidationError(
+          `Column "${column}" is a time and cannot be compared to a boolean.`
+        );
+      }
+      return kopaiQueryCompiler.parseTimeFilterValue(column, v);
+    }
+    if (typeof v !== "string") return typeof v === "boolean" ? (v ? 1 : 0) : v;
+    if (kind === "number") {
+      const n = kopaiQueryCompiler.parseNumericText(v);
+      if (n === undefined) {
+        throw new kopaiQueryCompiler.KopaiQueryValidationError(
+          `Column "${column}" holds numbers: ${JSON.stringify(v)} is not a number.`
+        );
+      }
+      return n;
+    }
+    const b = kopaiQueryCompiler.parseBooleanText(v);
+    if (b === undefined) {
+      throw new kopaiQueryCompiler.KopaiQueryValidationError(
+        `Column "${column}" holds true or false: ${JSON.stringify(v)} is neither. Use true or false.`
+      );
+    }
+    return b ? 1 : 0;
+  };
+
+  switch (f.op) {
+    case "eq":
+    case "neq":
+    case "gt":
+    case "gte":
+    case "lt":
+    case "lte":
+      return {
+        sql: `${col.sql} ${kopaiQueryCompiler.NUMBER_COMPARATOR_SQL[f.op]} ?`,
+        params: [...col.params, convert(f.value)],
+      };
+    case "in":
+    case "notIn":
+      return {
+        sql: `${col.sql} ${f.op === "in" ? "IN" : "NOT IN"} (${f.values.map(() => "?").join(", ")})`,
+        params: [...col.params, ...f.values.map(convert)],
+      };
+    default:
+      return null;
   }
 }
 

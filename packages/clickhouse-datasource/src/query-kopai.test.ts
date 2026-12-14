@@ -1029,3 +1029,449 @@ describe("empty logical group fallback (clickhouse)", () => {
     expect(sql).toContain("1=1");
   });
 });
+
+// ---------------------------------------------------------------------------
+// Filter values read for the column they are compared to (KOP-235)
+//
+// ClickHouse parses a String parameter into the column's exact type, so a
+// value has to be sent as the type the column holds. The database-backed
+// tests in datasource-query-six.test.ts run these shapes; here the SQL text.
+// ---------------------------------------------------------------------------
+
+describe("filters on typed columns (clickhouse, KOP-235)", () => {
+  const timeDimension = { type: "relative", lookback: "1h" } as const;
+  const pinSum = { column: "MetricType", op: "eq", value: "Sum" } as const;
+  const sumRaw = (
+    filter: NonNullable<kopaiQuery.MetricRawQuery["filters"]>[number]
+  ) =>
+    buildKopaiSql({
+      signal: "metrics",
+      mode: "raw",
+      filters: [pinSum, filter],
+      timeDimension,
+    });
+
+  describe("a time column", () => {
+    it("binds nanoseconds as a DateTime64(9)", () => {
+      const { sql, params } = buildKopaiSql(
+        baseTraceRaw([
+          { column: "Timestamp", op: "gte", value: 1704067201000000000 },
+        ])
+      );
+      expect(sql).toMatch(/`Timestamp` >= \{t_\d+:DateTime64\(9\)\}/);
+      expect(sql).not.toContain("Float64");
+      expect(Object.values(params)).toContain("2024-01-01 00:00:01.000000000");
+    });
+
+    it("keeps every digit of a nanosecond string", () => {
+      const { sql, params } = buildKopaiSql(
+        baseTraceRaw([
+          { column: "Timestamp", op: "eq", value: "1704067201123456789" },
+        ])
+      );
+      expect(sql).toMatch(/`Timestamp` = \{t_\d+:DateTime64\(9\)\}/);
+      expect(Object.values(params)).toContain("2024-01-01 00:00:01.123456789");
+    });
+
+    it("reads an ISO 8601 date-time, with or without an offset", () => {
+      for (const value of [
+        "2024-01-01T00:00:01.5Z",
+        "2024-01-01T01:00:01.5+01:00",
+        "2024-01-01 00:00:01.5",
+      ]) {
+        const { sql, params } = buildKopaiSql(
+          baseTraceRaw([{ column: "Timestamp", op: "neq", value }])
+        );
+        expect(sql).toMatch(/`Timestamp` <> \{t_\d+:DateTime64\(9\)\}/);
+        expect(Object.values(params), value).toContain(
+          "2024-01-01 00:00:01.500000000"
+        );
+      }
+    });
+
+    it("gives each value of in / notIn its own parameter", () => {
+      const { sql, params } = buildKopaiSql(
+        baseTraceRaw([
+          {
+            column: "Timestamp",
+            op: "notIn",
+            values: ["2024-01-01T00:00:01Z", "1704067202000000000"],
+          },
+        ])
+      );
+      expect(sql).toMatch(
+        /`Timestamp` NOT IN \(\{t_\d+:DateTime64\(9\)\}, \{t_\d+:DateTime64\(9\)\}\)/
+      );
+      expect(Object.values(params)).toEqual(
+        expect.arrayContaining([
+          "2024-01-01 00:00:01.000000000",
+          "2024-01-01 00:00:02.000000000",
+        ])
+      );
+    });
+
+    it("covers the metric time columns", () => {
+      const { sql } = sumRaw({ column: "StartTimeUnix", op: "gt", value: 0 });
+      expect(sql).toMatch(/`StartTimeUnix` > \{t_\d+:DateTime64\(9\)\}/);
+    });
+
+    it("refuses what is not an instant when the validator was skipped", () => {
+      expect(() =>
+        buildKopaiSql(
+          baseTraceRaw([{ column: "Timestamp", op: "gte", value: 1704067201 }])
+        )
+      ).toThrow(kopaiQueryCompiler.KopaiQueryValidationError);
+      expect(() =>
+        buildKopaiSql(
+          baseTraceRaw([{ column: "Timestamp", op: "eq", value: true }])
+        )
+      ).toThrow(kopaiQueryCompiler.KopaiQueryValidationError);
+    });
+  });
+
+  describe("a numeric column", () => {
+    it("binds a string that spells a number as that number", () => {
+      const { sql, params } = buildKopaiSql(
+        baseTraceRaw([{ column: "Duration", op: "eq", value: "1.5" }])
+      );
+      expect(sql).toMatch(/`Duration` = \{n_\d+:Float64\}/);
+      expect(Object.values(params)).toContain(1.5);
+      expect(Object.values(params)).not.toContain("1.5");
+    });
+
+    it("binds a list of such strings as numbers", () => {
+      const { sql, params } = buildKopaiSql(
+        baseTraceRaw([
+          { column: "Duration", op: "notIn", values: ["1", "2e3"] },
+        ])
+      );
+      expect(sql).toMatch(/`Duration` NOT IN \{nin_\d+:Array\(Float64\)\}/);
+      expect(Object.values(params)).toContainEqual([1, 2000]);
+    });
+
+    it("refuses a string that spells no number when the validator was skipped", () => {
+      expect(() =>
+        buildKopaiSql(
+          baseTraceRaw([{ column: "Duration", op: "eq", value: "kop" }])
+        )
+      ).toThrow(kopaiQueryCompiler.KopaiQueryValidationError);
+    });
+
+    it("leaves numbers and attributes as they were", () => {
+      const { sql } = buildKopaiSql(
+        baseTraceRaw([
+          { column: "Duration", op: "in", values: [1, 2] },
+          {
+            column: { container: "SpanAttributes", key: "k" },
+            op: "eq",
+            value: "1.5",
+          },
+        ])
+      );
+      expect(sql).toMatch(/`Duration` IN \{nin_\d+:Array\(Float64\)\}/);
+      expect(sql).toMatch(/SpanAttributes\['k'\] = \{s_\d+:String\}/);
+    });
+  });
+
+  describe("IsMonotonic", () => {
+    it("writes every accepted spelling as true or false", () => {
+      for (const [value, bound] of [
+        ["TRUE", "true"],
+        ["1", "true"],
+        ["False", "false"],
+        ["0", "false"],
+      ] as const) {
+        const { sql, params } = sumRaw({
+          column: "IsMonotonic",
+          op: "eq",
+          value,
+        });
+        expect(sql).toMatch(/`IsMonotonic` = \{s_\d+:String\}/);
+        expect(Object.values(params), value).toContain(bound);
+      }
+      const { sql, params } = sumRaw({
+        column: "IsMonotonic",
+        op: "in",
+        values: ["0", "1"],
+      });
+      expect(sql).toMatch(/`IsMonotonic` IN \{sin_\d+:Array\(String\)\}/);
+      expect(Object.values(params)).toContainEqual(["false", "true"]);
+    });
+
+    it("keeps a boolean value on the Bool parameter", () => {
+      const { sql } = sumRaw({ column: "IsMonotonic", op: "eq", value: true });
+      expect(sql).toMatch(/`IsMonotonic` = \{b_\d+:Bool\}/);
+    });
+  });
+
+  describe("AggregationTemporality", () => {
+    const column = "AggregationTemporality";
+
+    it("compares the stored number for the name a row shows", () => {
+      const { sql, params } = sumRaw({
+        column,
+        op: "eq",
+        value: "AGGREGATION_TEMPORALITY_CUMULATIVE",
+      });
+      expect(sql).toMatch(/`AggregationTemporality` = \{n_\d+:Float64\}/);
+      expect(Object.values(params)).toContain(2);
+    });
+
+    it("maps each name of a list, and a name no row has to -1", () => {
+      const { sql, params } = sumRaw({
+        column,
+        op: "notIn",
+        values: ["AGGREGATION_TEMPORALITY_DELTA", "1", "0", "nope"],
+      });
+      expect(sql).toMatch(
+        /`AggregationTemporality` NOT IN \{nin_\d+:Array\(Float64\)\}/
+      );
+      expect(Object.values(params)).toContainEqual([1, 1, 0, -1]);
+    });
+
+    it("matches a text pattern against the name", () => {
+      const { sql, params } = sumRaw({
+        column,
+        op: "notContains",
+        value: "delta",
+      });
+      expect(sql).toMatch(
+        /transform\(AggregationTemporality, \[0, 1, 2\], \['AGGREGATION_TEMPORALITY_UNSPECIFIED', 'AGGREGATION_TEMPORALITY_DELTA', 'AGGREGATION_TEMPORALITY_CUMULATIVE'\], ''\) NOT ILIKE \{s_\d+:String\}/
+      );
+      expect(Object.values(params)).toContain("%delta%");
+    });
+  });
+
+  describe("service.name, the attribute a top-level column holds", () => {
+    it("compares a boolean as text and a number through toFloat64OrNull", () => {
+      const { sql, params } = buildKopaiSql(
+        baseTraceRaw([
+          { column: "service.name", op: "eq", value: true },
+          { column: "service.name", op: "gt", value: 5 },
+        ])
+      );
+      expect(sql).toMatch(/`ServiceName` = \{b_\d+:String\}/);
+      expect(sql).toMatch(
+        /toFloat64OrNull\(`ServiceName`\) > \{n_\d+:Float64\}/
+      );
+      expect(Object.values(params)).toContain("true");
+    });
+
+    it("still reads the column itself for text, and counts it as before", () => {
+      const { sql } = buildKopaiSql({
+        signal: "traces",
+        mode: "aggregate",
+        measures: [{ op: "COUNT_DISTINCT", column: "service.name", as: "n" }],
+        filters: [{ column: "service.name", op: "eq", value: "a" }],
+        timeDimension,
+        output: { type: "summary" },
+      });
+      expect(sql).toMatch(/`ServiceName` = \{s_\d+:String\}/);
+      expect(sql).toContain("uniq(`ServiceName`) AS `n`");
+    });
+  });
+
+  it("text patterns on text columns compile as before", () => {
+    const cases = [
+      ["contains", "ILIKE", "%a\\_b%"],
+      ["notContains", "NOT ILIKE", "%a\\_b%"],
+      ["startsWith", "ILIKE", "a\\_b%"],
+      ["endsWith", "ILIKE", "%a\\_b"],
+    ] as const;
+    for (const [op, sqlOp, pattern] of cases) {
+      const { sql, params } = buildKopaiSql(
+        baseTraceRaw([{ column: "SpanName", op, value: "a_b" }])
+      );
+      expect(sql, op).toContain(`\`SpanName\` ${sqlOp} {s_2:String}`);
+      expect(Object.values(params), op).toContain(pattern);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A measure alias that names a stored column (KOP-235)
+// ---------------------------------------------------------------------------
+
+describe("measure alias against the columns a query reads (clickhouse, KOP-235)", () => {
+  const timeDimension = { type: "relative", lookback: "1h" } as const;
+  const traces = (
+    over: Partial<kopaiQuery.TraceAggregateQuery>
+  ): kopaiQuery.TraceAggregateQuery => ({
+    signal: "traces",
+    mode: "aggregate",
+    measures: [{ op: "COUNT", as: "n" }],
+    timeDimension,
+    output: { type: "summary" },
+    ...over,
+  });
+  const refuses = (q: kopaiQuery.KopaiQuery, where: string) => {
+    expect(() => buildKopaiSql(q)).toThrow(
+      kopaiQueryCompiler.KopaiQueryValidationError
+    );
+    expect(() => buildKopaiSql(q)).toThrow(
+      new RegExp(
+        `is also the name of a stored column that ${where} in this query.*rename the measure`
+      )
+    );
+  };
+
+  it("refuses the time column, which every query's window reads", () => {
+    refuses(
+      traces({ measures: [{ op: "COUNT", as: "Timestamp" }] }),
+      "the time window reads"
+    );
+    refuses(
+      {
+        signal: "metrics",
+        mode: "aggregate",
+        measures: [{ op: "COUNT", as: "TimeUnix" }],
+        filters: [{ column: "MetricType", op: "eq", value: "Gauge" }],
+        timeDimension,
+        output: { type: "summary" },
+      },
+      "the time window reads"
+    );
+  });
+
+  it("refuses a column a filter reads, through any kind of ref", () => {
+    refuses(
+      traces({
+        measures: [{ op: "COUNT", as: "Duration" }],
+        filters: [{ or: [{ column: "Duration", op: "gt", value: 5 }] }],
+      }),
+      "a filter reads"
+    );
+    refuses(
+      traces({
+        measures: [{ op: "COUNT", as: "ServiceName" }],
+        filters: [{ column: "service.name", op: "eq", value: "a" }],
+      }),
+      "a filter reads"
+    );
+    refuses(
+      traces({
+        measures: [{ op: "COUNT", as: "SpanAttributes" }],
+        filters: [
+          {
+            column: { container: "SpanAttributes", key: "k" },
+            op: "eq",
+            value: "v",
+          },
+        ],
+      }),
+      "a filter reads"
+    );
+    refuses(
+      traces({
+        measures: [{ op: "COUNT", as: "ResourceAttributes" }],
+        filters: [{ column: "host.name", op: "eq", value: "h" }],
+      }),
+      "a filter reads"
+    );
+  });
+
+  it("refuses a column a dimension reads under another key", () => {
+    refuses(
+      traces({
+        measures: [{ op: "COUNT", as: "ServiceName" }],
+        dimensions: ["service.name"],
+      }),
+      "a dimension reads"
+    );
+    refuses(
+      traces({
+        measures: [{ op: "COUNT", as: "SpanAttributes" }],
+        dimensions: [{ container: "SpanAttributes", key: "k" }],
+      }),
+      "a dimension reads"
+    );
+  });
+
+  it("refuses a column another measure reads", () => {
+    refuses(
+      traces({
+        measures: [
+          { op: "SUM", column: "Duration", as: "Duration" },
+          { op: "AVG", column: "Duration", as: "mean" },
+        ],
+      }),
+      "another measure reads"
+    );
+    refuses(
+      traces({
+        measures: [
+          { op: "ERROR_RATE", as: "rate" },
+          { op: "COUNT", as: "StatusCode" },
+        ],
+      }),
+      "another measure reads"
+    );
+    // A percentile also reads the columns of its sampling key.
+    refuses(
+      traces({
+        measures: [
+          { op: "P95", column: "Duration", as: "p95" },
+          { op: "COUNT", as: "SpanId" },
+        ],
+      }),
+      "another measure reads"
+    );
+  });
+
+  it("keeps an alias that names the column the measure itself reads", () => {
+    const { sql } = buildKopaiSql(
+      traces({
+        measures: [{ op: "SUM", column: "Duration", as: "Duration" }],
+        dimensions: ["SpanName"],
+      })
+    );
+    expect(sql).toContain("sum(`Duration`) AS `Duration`");
+    expect(() =>
+      buildKopaiSql(
+        traces({ measures: [{ op: "ERROR_RATE", as: "StatusCode" }] })
+      )
+    ).not.toThrow();
+    expect(() =>
+      buildKopaiSql(
+        traces({ measures: [{ op: "P95", column: "Duration", as: "SpanId" }] })
+      )
+    ).not.toThrow();
+  });
+
+  it("keeps an alias that names a column the query does not read", () => {
+    expect(() =>
+      buildKopaiSql(
+        traces({
+          measures: [{ op: "COUNT", as: "SpanName" }],
+          filters: [{ column: "StatusCode", op: "eq", value: "Error" }],
+          dimensions: ["SpanKind"],
+        })
+      )
+    ).not.toThrow();
+    // A null check on a column that is never null compiles to a constant.
+    expect(() =>
+      buildKopaiSql(
+        traces({
+          measures: [{ op: "COUNT", as: "Duration" }],
+          filters: [{ column: "Duration", op: "isNotNull" }],
+        })
+      )
+    ).not.toThrow();
+  });
+
+  it("does not apply to the staged metric path, which selects from its own stages", () => {
+    expect(() =>
+      buildKopaiSql({
+        signal: "metrics",
+        mode: "aggregate",
+        measures: [{ op: "INCREASE", column: "Value", as: "TimeUnix" }],
+        filters: [
+          { column: "MetricType", op: "eq", value: "Sum" },
+          { column: "IsMonotonic", op: "eq", value: true },
+        ],
+        timeDimension,
+        output: { type: "summary" },
+      })
+    ).not.toThrow();
+  });
+});

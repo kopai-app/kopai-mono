@@ -116,7 +116,15 @@ type ColumnRef = ColumnRefStructural;
 interface ResolvedRef {
   sql: string; // SQL expression to read the value (no alias)
   projectionKey: string; // result key (aggregate row key + orderBy key)
-  isString: boolean; // attribute Map() lookups return String — useful for numeric ops
+  // The value is an attribute's text: a Map() lookup, or ServiceName, the
+  // top-level copy of service.name. A number is compared to it through
+  // toFloat64OrNull and a boolean as "true"/"false".
+  isString: boolean;
+  // A Map() lookup, where a missing key reads as "": COUNT_DISTINCT must not
+  // count that as a value.
+  emptyIsMissing: boolean;
+  // The stored column the expression reads; null for a constant.
+  column: string | null;
 }
 
 // Attribute-map containers are the only identifiers in this builder that come
@@ -152,6 +160,8 @@ function resolveRefSql(signal: Signal, ref: ColumnRef): ResolvedRef {
       sql: `${ref.container}[${quoteLiteral(ref.key)}]`,
       projectionKey: `${ref.container}.${ref.key}`,
       isString: true,
+      emptyIsMissing: true,
+      column: ref.container,
     };
   }
   const topLevelSet =
@@ -161,12 +171,24 @@ function resolveRefSql(signal: Signal, ref: ColumnRef): ResolvedRef {
         ? LOG_TOPLEVEL_COLUMNS
         : METRIC_TOPLEVEL_COLUMNS;
   if (topLevelSet.has(ref)) {
-    return { sql: `\`${ref}\``, projectionKey: ref, isString: false };
+    return {
+      sql: `\`${ref}\``,
+      projectionKey: ref,
+      isString: false,
+      emptyIsMissing: false,
+      column: ref,
+    };
   }
   // semconv attribute — check the override map for ServiceName-style shortcuts.
   const override = TOPLEVEL_FOR_SEMCONV[ref];
   if (override && topLevelSet.has(override)) {
-    return { sql: `\`${override}\``, projectionKey: ref, isString: false };
+    return {
+      sql: `\`${override}\``,
+      projectionKey: ref,
+      isString: true,
+      emptyIsMissing: false,
+      column: override,
+    };
   }
   // semconv attribute — use compiler to find the right container.
   const resolved = kopaiQueryCompiler.resolveColumn(signal, ref);
@@ -175,10 +197,18 @@ function resolveRefSql(signal: Signal, ref: ColumnRef): ResolvedRef {
       sql: `${resolved.container}[${quoteLiteral(resolved.key)}]`,
       projectionKey: ref,
       isString: true,
+      emptyIsMissing: true,
+      column: resolved.container,
     };
   }
   // structural fallback (shouldn't happen because we checked uppercase above)
-  return { sql: `\`${ref}\``, projectionKey: ref, isString: false };
+  return {
+    sql: `\`${ref}\``,
+    projectionKey: ref,
+    isString: false,
+    emptyIsMissing: false,
+    column: ref,
+  };
 }
 
 // A dimension, which for metrics can be MetricType. That is not a stored
@@ -202,6 +232,8 @@ function resolveDimensionSql(
       sql: quoteLiteral(metricType),
       projectionKey: "MetricType",
       isString: true,
+      emptyIsMissing: false,
+      column: null,
     };
   }
   return resolveRefSql(signal, ref);
@@ -255,6 +287,8 @@ function compileFilter(
     return `(${inner})`;
   }
   const col = resolveRefSql(signal, f.column);
+  const typed = compileTypedColumnFilter(signal, f, col, ctx);
+  if (typed !== null) return typed;
   switch (f.op) {
     case "eq":
     case "neq": {
@@ -282,22 +316,11 @@ function compileFilter(
         ? `${col.sql} = {${p}:String}`
         : `${col.sql} != {${p}:String}`;
     }
-    case "contains": {
-      const p = nextParam(ctx, `%${escapeLikePattern(f.value)}%`, "s");
-      return `${col.sql} ILIKE {${p}:String}`;
-    }
-    case "notContains": {
-      const p = nextParam(ctx, `%${escapeLikePattern(f.value)}%`, "s");
-      return `${col.sql} NOT ILIKE {${p}:String}`;
-    }
-    case "startsWith": {
-      const p = nextParam(ctx, `${escapeLikePattern(f.value)}%`, "s");
-      return `${col.sql} ILIKE {${p}:String}`;
-    }
-    case "endsWith": {
-      const p = nextParam(ctx, `%${escapeLikePattern(f.value)}`, "s");
-      return `${col.sql} ILIKE {${p}:String}`;
-    }
+    case "contains":
+    case "notContains":
+    case "startsWith":
+    case "endsWith":
+      return compilePatternFilter(f.op, f.value, col.sql, ctx);
     case "gt":
     case "gte":
     case "lt":
@@ -335,6 +358,193 @@ function compileFilter(
       return f.op === "isNull" ? `empty(${col.sql})` : `notEmpty(${col.sql})`;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Filters whose value has to be read for the column it is compared to
+// ---------------------------------------------------------------------------
+// The validator (validateFilterValueKinds in core) has already refused a
+// value the column cannot hold. What is left still needs the column's type to
+// compile: ClickHouse parses a String parameter into the column's exact type,
+// so "1.5" against a UInt64 or an ISO date-time against a DateTime64 is an
+// error, where the same value sent as the right type is a comparison.
+
+type LeafFilter = Exclude<AnyFilterExpr, { and: unknown } | { or: unknown }>;
+
+function compilePatternFilter(
+  op: "contains" | "notContains" | "startsWith" | "endsWith",
+  value: string,
+  textSql: string,
+  ctx: ParamCtx
+): string {
+  const needle = escapeLikePattern(value);
+  const pattern =
+    op === "startsWith"
+      ? `${needle}%`
+      : op === "endsWith"
+        ? `%${needle}`
+        : `%${needle}%`;
+  const p = nextParam(ctx, pattern, "s");
+  return `${textSql} ${op === "notContains" ? "NOT " : ""}ILIKE {${p}:String}`;
+}
+
+// AggregationTemporality is an Int32 here and its OTLP name in every result
+// row (ch-row-schemas.ts), so a filter names it the way rows show it.
+const AGGREGATION_TEMPORALITY_NAMES = [
+  "AGGREGATION_TEMPORALITY_UNSPECIFIED",
+  "AGGREGATION_TEMPORALITY_DELTA",
+  "AGGREGATION_TEMPORALITY_CUMULATIVE",
+];
+const AGGREGATION_TEMPORALITY_AS_TEXT = `transform(AggregationTemporality, [0, 1, 2], [${AGGREGATION_TEMPORALITY_NAMES.map(
+  quoteLiteral
+).join(", ")}], '')`;
+
+// The stored number for a name; a string spelling a number is that number;
+// anything else is a value no row has.
+function aggregationTemporalityCode(value: string): number {
+  const byName = AGGREGATION_TEMPORALITY_NAMES.indexOf(value);
+  if (byName !== -1) return byName;
+  return kopaiQueryCompiler.parseNumericText(value) ?? -1;
+}
+
+function numberFromText(column: string, value: string): number {
+  const n = kopaiQueryCompiler.parseNumericText(value);
+  if (n === undefined) {
+    throw new kopaiQueryCompiler.KopaiQueryValidationError(
+      `Column "${column}" holds numbers: ${JSON.stringify(value)} is not a number.`
+    );
+  }
+  return n;
+}
+
+function booleanFromText(column: string, value: string): string {
+  const b = kopaiQueryCompiler.parseBooleanText(value);
+  if (b === undefined) {
+    throw new kopaiQueryCompiler.KopaiQueryValidationError(
+      `Column "${column}" holds true or false: ${JSON.stringify(value)} is neither. Use true or false.`
+    );
+  }
+  return b ? "true" : "false";
+}
+
+function timeParam(
+  column: string,
+  value: string | number | boolean,
+  ctx: ParamCtx
+): string {
+  if (typeof value === "boolean") {
+    throw new kopaiQueryCompiler.KopaiQueryValidationError(
+      `Column "${column}" is a time and cannot be compared to a boolean.`
+    );
+  }
+  const ns = kopaiQueryCompiler.parseTimeFilterValue(column, value);
+  return `{${nextParam(ctx, nanosToDateTime64(ns.toString()), "t")}:DateTime64(9)}`;
+}
+
+/**
+ * The SQL for a filter on a structural column whose values need converting,
+ * or null when the generic compilation below already fits.
+ */
+function compileTypedColumnFilter(
+  signal: Signal,
+  f: LeafFilter,
+  col: ResolvedRef,
+  ctx: ParamCtx
+): string | null {
+  if (typeof f.column !== "string") return null;
+  if (f.op === "isNull" || f.op === "isNotNull") return null;
+  const column = f.column;
+  const kind = kopaiQueryCompiler.structuralColumnKind(signal, column);
+
+  if (kind === "time") {
+    switch (f.op) {
+      case "eq":
+      case "neq":
+      case "gt":
+      case "gte":
+      case "lt":
+      case "lte":
+        return `${col.sql} ${kopaiQueryCompiler.NUMBER_COMPARATOR_SQL[f.op]} ${timeParam(column, f.value, ctx)}`;
+      case "in":
+      case "notIn": {
+        const list = f.values.map((v) => timeParam(column, v, ctx));
+        return `${col.sql} ${f.op === "notIn" ? "NOT " : ""}IN (${list.join(", ")})`;
+      }
+      default:
+        return null;
+    }
+  }
+
+  if (signal === "metrics" && column === "AggregationTemporality") {
+    switch (f.op) {
+      case "eq":
+      case "neq": {
+        if (typeof f.value !== "string") return null;
+        const p = nextParam(ctx, aggregationTemporalityCode(f.value), "n");
+        return `${col.sql} ${kopaiQueryCompiler.NUMBER_COMPARATOR_SQL[f.op]} {${p}:Float64}`;
+      }
+      case "in":
+      case "notIn": {
+        const codes = f.values.map((v) =>
+          typeof v === "string" ? aggregationTemporalityCode(v) : v
+        );
+        const p = nextParam(ctx, codes, "nin");
+        return `${col.sql} ${f.op === "notIn" ? "NOT " : ""}IN {${p}:Array(Float64)}`;
+      }
+      case "contains":
+      case "notContains":
+      case "startsWith":
+      case "endsWith":
+        return compilePatternFilter(
+          f.op,
+          f.value,
+          AGGREGATION_TEMPORALITY_AS_TEXT,
+          ctx
+        );
+      default:
+        return null;
+    }
+  }
+
+  if (kind === "number") {
+    if ((f.op === "eq" || f.op === "neq") && typeof f.value === "string") {
+      const p = nextParam(ctx, numberFromText(column, f.value), "n");
+      return `${col.sql} ${kopaiQueryCompiler.NUMBER_COMPARATOR_SQL[f.op]} {${p}:Float64}`;
+    }
+    if (
+      (f.op === "in" || f.op === "notIn") &&
+      typeof f.values[0] === "string"
+    ) {
+      const numbers = f.values.map((v) =>
+        typeof v === "string" ? numberFromText(column, v) : v
+      );
+      const p = nextParam(ctx, numbers, "nin");
+      return `${col.sql} ${f.op === "notIn" ? "NOT " : ""}IN {${p}:Array(Float64)}`;
+    }
+    return null;
+  }
+
+  if (kind === "boolean") {
+    // ClickHouse reads "true"/"false" into a Bool; "1"/"0" and other casings
+    // are written out so every accepted spelling is one it reads.
+    if ((f.op === "eq" || f.op === "neq") && typeof f.value === "string") {
+      const p = nextParam(ctx, booleanFromText(column, f.value), "s");
+      return `${col.sql} ${f.op === "eq" ? "=" : "!="} {${p}:String}`;
+    }
+    if (
+      (f.op === "in" || f.op === "notIn") &&
+      typeof f.values[0] === "string"
+    ) {
+      const texts = f.values.map((v) =>
+        typeof v === "string" ? booleanFromText(column, v) : String(v)
+      );
+      const p = nextParam(ctx, texts, "sin");
+      return `${col.sql} ${f.op === "notIn" ? "NOT " : ""}IN {${p}:Array(String)}`;
+    }
+    return null;
+  }
+
+  return null;
 }
 
 // Top-level columns that hold a number, a Bool or a DateTime64. None is
@@ -531,7 +741,7 @@ function compileMeasure(
     // value (N+1). nullIf maps missing/empty to NULL (which uniq ignores),
     // matching SQLite's COUNT(DISTINCT NULLIF(...)). Structural columns are
     // counted directly.
-    const expr = r.isString ? `nullIf(${r.sql}, '')` : r.sql;
+    const expr = r.emptyIsMissing ? `nullIf(${r.sql}, '')` : r.sql;
     return `uniq(${expr}) AS ${alias}`;
   }
   const r = resolveRefSql(signal, m.column);
@@ -1391,7 +1601,9 @@ function stagedExistingMeasure(
   const r = resolveRefSql("metrics", m.column);
   if (m.op === "COUNT_DISTINCT") {
     return {
-      rowExprs: [`${r.isString ? `nullIf(${r.sql}, '')` : r.sql} AS ${input}`],
+      rowExprs: [
+        `${r.emptyIsMissing ? `nullIf(${r.sql}, '')` : r.sql} AS ${input}`,
+      ],
       seriesExprs: [`uniqState(${input}) AS ${state}`],
       finalExprs: [`uniqMerge(${state}) AS ${alias}`],
     };
@@ -1432,6 +1644,77 @@ function stagedExistingMeasure(
   };
 }
 
+// Columns a percentile reads besides its own: PERCENTILE_DETERMINATOR.
+const PERCENTILE_DETERMINATOR_COLUMNS: Record<Signal, readonly string[]> = {
+  traces: ["TraceId", "SpanId"],
+  logs: ["Timestamp", "Body", "ServiceName", "TraceId", "SpanId"],
+  metrics: [
+    "MetricName",
+    "MetricUnit",
+    "ScopeName",
+    "ScopeVersion",
+    "ResourceAttributes",
+    "Attributes",
+    "TimeUnix",
+  ],
+};
+
+function measureReadColumns(signal: Signal, m: MeasureExprShape): string[] {
+  if (m.op === "ERROR_RATE") return ["StatusCode"];
+  if (!("column" in m)) return [];
+  const own = resolveRefSql(signal, m.column).column;
+  return [
+    ...(own === null ? [] : [own]),
+    ...(isPercentileOp(m.op) ? PERCENTILE_DETERMINATOR_COLUMNS[signal] : []),
+  ];
+}
+
+// ClickHouse resolves a name to a SELECT alias before a column, anywhere in
+// the query. A measure aliased `Duration` next to a filter on Duration turns
+// the WHERE into `count() > 5` (ILLEGAL_AGGREGATION); next to another measure
+// of Duration it nests one aggregate in the other. The caller cannot repair
+// from that server error, so the clash is refused here and names its fix. A
+// measure may still carry the name of the column it reads itself
+// (`sum(Duration) AS Duration`), and of any column the query does not read.
+// The staged metric path selects from its own stages and is not affected.
+function assertNoAliasShadowsReadColumn(
+  signal: Signal,
+  measures: readonly MeasureExprShape[],
+  filters: AnyFilterExpr[] | undefined,
+  dimensions: readonly ResolvedRef[]
+): void {
+  const readBy = new Map<string, string>();
+  const note = (column: string | null, where: string) => {
+    if (column !== null && !readBy.has(column)) readBy.set(column, where);
+  };
+  note(kopaiQueryCompiler.timeColumnForSignal(signal), "the time window reads");
+  for (const leaf of kopaiQueryCompiler.collectFilterLeaves(filters)) {
+    const nullCheck = leaf.op === "isNull" || leaf.op === "isNotNull";
+    if (
+      nullCheck &&
+      typeof leaf.column === "string" &&
+      NEVER_NULL_SCALAR_COLUMNS[signal].has(leaf.column)
+    ) {
+      continue; // compiled to a constant: the column is not read
+    }
+    note(resolveRefSql(signal, leaf.column).column, "a filter reads");
+  }
+  for (const d of dimensions) note(d.column, "a dimension reads");
+  const perMeasure = measures.map((m) => measureReadColumns(signal, m));
+  measures.forEach((m, i) => {
+    const where =
+      readBy.get(m.as) ??
+      (perMeasure.some((cols, j) => j !== i && cols.includes(m.as))
+        ? "another measure reads"
+        : undefined);
+    if (where !== undefined) {
+      throw new kopaiQueryCompiler.KopaiQueryValidationError(
+        `Measure alias "${m.as}" is also the name of a stored column that ${where} in this query, and the database would take one for the other; rename the measure.`
+      );
+    }
+  });
+}
+
 function buildAggregateSql(args: {
   signal: Signal;
   table: string;
@@ -1465,12 +1748,15 @@ function buildAggregateSql(args: {
   const dims: unknown[] = q.dimensions ?? [];
   const groupBySql: string[] = [];
   const selectDimSql: string[] = [];
+  const resolvedDims: ResolvedRef[] = [];
   for (const d of dims) {
     const r = resolveDimensionSql(signal, toColumnRef(d), args.metricType);
+    resolvedDims.push(r);
     const alias = escapeIdent(r.projectionKey);
     selectDimSql.push(`${r.sql} AS ${alias}`);
     groupBySql.push(r.sql);
   }
+  assertNoAliasShadowsReadColumn(signal, q.measures, filters, resolvedDims);
   if (bucketSeconds !== null) {
     const tsCol = kopaiQueryCompiler.timeColumnForSignal(signal);
     const bucketExpr = `toStartOfInterval(${tsCol}, INTERVAL ${String(bucketSeconds)} SECOND)`;
