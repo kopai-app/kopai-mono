@@ -1,5 +1,13 @@
 # @kopai/ui-core
 
+## 0.3.5
+
+### Patch Changes
+
+- Updated dependencies [a49b643]
+  - @kopai/core@0.14.2
+  - @kopai/sdk@0.11.3
+
 ## 0.3.4
 
 ### Patch Changes

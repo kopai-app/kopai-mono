@@ -1,6 +1,6 @@
 {
   "name": "@kopai/clickhouse-datasource",
-  "version": "0.12.2",
+  "version": "0.12.3",
   "license": "Apache-2.0",
   "author": "Vladimir Adamic",
   "repository": {

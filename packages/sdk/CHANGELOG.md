@@ -1,5 +1,12 @@
 # @kopai/sdk
 
+## 0.11.3
+
+### Patch Changes
+
+- Updated dependencies [a49b643]
+  - @kopai/core@0.14.2
+
 ## 0.11.2
 
 ### Patch Changes
