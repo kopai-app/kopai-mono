@@ -22,7 +22,9 @@ Now works:
   (`kopaiQueryCompiler.parseTimeFilterValue`), so it names the same instant on
   each.
 - A string that spells a number against a numeric column
-  (`Duration eq "1.5"`), whatever the column's integer type.
+  (`Duration eq "1.5"`), whatever the column's integer type. An integer
+  string is compared digit for digit, past the 2^53 a JavaScript number
+  holds exactly.
 - `AggregationTemporality` filtered by the name rows show
   (`AGGREGATION_TEMPORALITY_DELTA`), including text patterns, on ClickHouse,
   where it is stored as a number.

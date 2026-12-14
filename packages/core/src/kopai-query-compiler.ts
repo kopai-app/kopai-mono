@@ -897,13 +897,26 @@ export function structuralColumnKind(
   return NUMERIC_STRUCTURAL_COLUMNS.metrics.has(column) ? "number" : "text";
 }
 
-const NUMERIC_TEXT = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+// `\d+(?:\.\d*)?`, not `\d+\.?\d*`: the latter can split one digit run in
+// many ways and takes quadratic time to refuse a long one.
+const NUMERIC_TEXT = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const INTEGER_TEXT = /^[+-]?\d+$/;
 
 /** The number a string spells ("17", "-1.5", "1e3"), or undefined. */
 export function parseNumericText(value: string): number | undefined {
   if (!NUMERIC_TEXT.test(value)) return undefined;
   const n = Number(value);
   return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * The integer a string spells exactly ("17", "-5", "007"), or undefined for
+ * anything else, "1.0" and "1e3" included. A JavaScript number holds integers
+ * exactly only up to 2^53; a backend binds this instead where the column is a
+ * 64-bit integer.
+ */
+export function parseIntegerText(value: string): bigint | undefined {
+  return INTEGER_TEXT.test(value) ? BigInt(value) : undefined;
 }
 
 /** The boolean a string spells ("true", "false", "1", "0"), or undefined. */
@@ -923,9 +936,15 @@ const MAX_TIME_NS = (1n << 63n) - 1n;
 const MIN_PLAUSIBLE_TIME_NS = 100_000_000_000_000n;
 const TIME_TEXT =
   /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?(Z|[+-]\d{2}:\d{2})?$/;
+const TIME_NANOSECONDS =
+  "nanoseconds since the Unix epoch, as result rows show it";
 const TIME_VALUE_FORMS =
-  `nanoseconds since the Unix epoch, as result rows show it (a number, or a digit string such as "1796083200137000000" to keep every digit), ` +
+  `${TIME_NANOSECONDS} (a number, or a digit string such as "1796083200137000000" to keep every digit), ` +
   `or an ISO 8601 date-time such as "2026-12-01T00:00:00.137Z"`;
+// gt/gte/lt/lte take a number only (the schema), so their messages must not
+// offer a date-time string: the caller would follow it into a schema error.
+const TIME_RANGE_FORMS = `a number of ${TIME_NANOSECONDS}; to bound a query by ISO 8601 date-times, use timeDimension`;
+const RANGE_OPS: ReadonlySet<string> = new Set(["gt", "gte", "lt", "lte"]);
 
 function timeTextToNanos(value: string): bigint | undefined {
   const m = TIME_TEXT.exec(value);
@@ -972,52 +991,57 @@ function timeTextToNanos(value: string): bigint | undefined {
  * The instant a filter value on a time column names, in nanoseconds since the
  * Unix epoch. A number or digit string is nanoseconds, the unit result rows
  * carry; a date-time string is ISO 8601, read as UTC when it has no zone.
- * Throws KopaiQueryValidationError for anything else. Both backends compile
- * time filters from this, so a value means the same instant on each.
+ * Throws KopaiQueryValidationError for anything else; `op` is the filter's
+ * operator and only shapes that message. Both backends compile time filters
+ * from this, so a value means the same instant on each.
  */
 export function parseTimeFilterValue(
   column: string,
-  value: string | number
+  value: string | number,
+  op?: string
 ): bigint {
   const shown = JSON.stringify(value);
-  let ns: bigint | undefined;
-  if (typeof value === "number") {
-    if (!Number.isInteger(value)) {
-      throw new KopaiQueryValidationError(
-        Number.isFinite(value) && Math.abs(value) < 1e14
-          ? `Column "${column}" is a time, compared in nanoseconds since the Unix epoch: ${shown} looks like seconds or milliseconds. ` +
-              `Convert it to nanoseconds (seconds × 1e9, milliseconds × 1e6), or pass an ISO 8601 date-time such as "2026-12-01T00:00:00.137Z".`
-          : `Column "${column}" is a time: ${shown} is not a whole number of nanoseconds. Use ${TIME_VALUE_FORMS}.`
-      );
-    }
-    ns = BigInt(value);
-  } else if (/^\d+$/.test(value)) {
-    ns = BigInt(value);
-  } else {
-    ns = timeTextToNanos(value);
+  const isRange = op !== undefined && RANGE_OPS.has(op);
+  const forms = isRange ? TIME_RANGE_FORMS : TIME_VALUE_FORMS;
+  const refuse = (problem: string): never => {
+    throw new KopaiQueryValidationError(`Column "${column}" ${problem}`);
+  };
+  const tooSmall = () =>
+    refuse(
+      `is a time, compared in nanoseconds since the Unix epoch: ${shown} looks like seconds or milliseconds. ` +
+        `Convert it to nanoseconds (seconds × 1e9, milliseconds × 1e6)` +
+        (isRange
+          ? `; to bound a query by ISO 8601 date-times, use timeDimension.`
+          : `, or pass an ISO 8601 date-time such as "2026-12-01T00:00:00.137Z".`)
+    );
+
+  if (typeof value === "string" && !/^\d+$/.test(value)) {
+    const ns = timeTextToNanos(value);
     if (ns === undefined) {
-      throw new KopaiQueryValidationError(
-        `Column "${column}" is a time: ${shown} is not a time value. Use ${TIME_VALUE_FORMS}.`
-      );
+      return refuse(`is a time: ${shown} is not a time value. Use ${forms}.`);
     }
     if (ns < 0n || ns > MAX_TIME_NS) {
-      throw new KopaiQueryValidationError(
-        `Column "${column}" is a time: ${shown} is outside the range a time column holds (1970-01-01 to 2262-04-11).`
+      return refuse(
+        `is a time: ${shown} is outside the range a time column holds (1970-01-01 to 2262-04-11).`
       );
     }
     return ns;
   }
+
+  if (typeof value === "number" && !Number.isInteger(value)) {
+    return Number.isFinite(value) && Math.abs(value) < 1e14
+      ? tooSmall()
+      : refuse(
+          `is a time: ${shown} is not a whole number of nanoseconds. Use ${forms}.`
+        );
+  }
+  const ns = BigInt(value);
   if (ns < 0n || ns > MAX_TIME_NS) {
-    throw new KopaiQueryValidationError(
-      `Column "${column}" is a time: ${shown} nanoseconds is outside the range a time column holds (0 to ${String(MAX_TIME_NS)}, the year 2262).`
+    return refuse(
+      `is a time: ${shown} nanoseconds is outside the range a time column holds (0 to ${String(MAX_TIME_NS)}, the year 2262).`
     );
   }
-  if (ns !== 0n && ns < MIN_PLAUSIBLE_TIME_NS) {
-    throw new KopaiQueryValidationError(
-      `Column "${column}" is a time, compared in nanoseconds since the Unix epoch: ${shown} looks like seconds or milliseconds. ` +
-        `Convert it to nanoseconds (seconds × 1e9, milliseconds × 1e6), or pass an ISO 8601 date-time such as "2026-12-01T00:00:00.137Z".`
-    );
-  }
+  if (ns !== 0n && ns < MIN_PLAUSIBLE_TIME_NS) return tooSmall();
   return ns;
 }
 
@@ -1097,7 +1121,7 @@ function validateFilterValueKinds(q: KopaiQuery): void {
             `Column "${col}" is a time and cannot be compared to the boolean ${shown}. Use ${TIME_VALUE_FORMS}.`
           );
         }
-        parseTimeFilterValue(col, v);
+        parseTimeFilterValue(col, v, leaf.op);
       }
     }
   }

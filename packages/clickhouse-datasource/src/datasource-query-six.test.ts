@@ -1249,6 +1249,32 @@ describe("filter values are read for the column they are compared to (KOP-235)",
         { column: "Duration", op: "in", values: ["5e6", "2000000"] },
       ])
     ).toEqual(["span-001", "span-002"]);
+    expect(
+      await spans([
+        { column: "Duration", op: "notIn", values: ["5000000", "-1", "1.5"] },
+      ])
+    ).toEqual(["span-002", "span-003"]);
+  });
+
+  it("an integer string is compared by value, whatever the column's width", async () => {
+    // Read into the column's own type, "005000000" was refused (code 53) and
+    // 2^64 wrapped round to 0.
+    expect(
+      await spans([{ column: "Duration", op: "eq", value: "005000000" }])
+    ).toEqual(["span-001"]);
+    expect(
+      await spans([
+        { column: "Duration", op: "eq", value: "18446744073709551616" },
+      ])
+    ).toEqual([]);
+    expect(await spans([{ column: "Duration", op: "gt", value: -1 }])).toEqual([
+      "span-001",
+      "span-002",
+      "span-003",
+    ]);
+    expect(
+      await spans([{ column: "Duration", op: "neq", value: "-5000000" }])
+    ).toEqual(["span-001", "span-002", "span-003"]);
   });
 
   it("service.name is an attribute's text even though a column holds it", async () => {

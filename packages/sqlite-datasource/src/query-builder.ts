@@ -346,6 +346,9 @@ function buildFilter(signal: Signal, f: AnyFilterExpr): SqlFragment {
   }
 }
 
+const SQLITE_INTEGER_MAX = (1n << 63n) - 1n;
+const SQLITE_INTEGER_MIN = -(1n << 63n);
+
 // A filter on a structural column whose value has to be read for the kind of
 // column it is compared to, or null when the generic compilation above fits.
 // The validator has already refused a value the column cannot hold. A time
@@ -370,7 +373,7 @@ function buildTypedColumnFilter(
           `Column "${column}" is a time and cannot be compared to a boolean.`
         );
       }
-      return kopaiQueryCompiler.parseTimeFilterValue(column, v);
+      return kopaiQueryCompiler.parseTimeFilterValue(column, v, f.op);
     }
     if (typeof v !== "string") return typeof v === "boolean" ? (v ? 1 : 0) : v;
     if (kind === "number") {
@@ -380,7 +383,15 @@ function buildTypedColumnFilter(
           `Column "${column}" holds numbers: ${JSON.stringify(v)} is not a number.`
         );
       }
-      return n;
+      // An integer is bound whole: a JavaScript number would round one past
+      // 2^53 before SQLite compared it. One beyond INTEGER's 64 bits cannot
+      // equal a stored integer, and compares as the REAL it is nearest to.
+      const integer = kopaiQueryCompiler.parseIntegerText(v);
+      return integer !== undefined &&
+        integer >= SQLITE_INTEGER_MIN &&
+        integer <= SQLITE_INTEGER_MAX
+        ? integer
+        : n;
     }
     const b = kopaiQueryCompiler.parseBooleanText(v);
     if (b === undefined) {

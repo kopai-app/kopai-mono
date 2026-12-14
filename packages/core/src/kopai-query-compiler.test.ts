@@ -9,6 +9,7 @@ import {
   findMetricTypePin,
   orderByWithoutMetricType,
   parseBooleanText,
+  parseIntegerText,
   parseKopaiQuery,
   parseNumericText,
   parseTimeFilterValue,
@@ -870,6 +871,31 @@ describe("filter values suit the column they are compared to (KOP-235)", () => {
       );
     });
 
+    it("offers a range operator only what it takes: a number, or timeDimension", () => {
+      // gt/gte/lt/lte accept a number only; a date-time string there is a
+      // schema error, so the message must not suggest one.
+      for (const op of ["gt", "gte", "lt", "lte"]) {
+        let message = "";
+        try {
+          parseTimeFilterValue("Timestamp", 1796083200, op);
+        } catch (e) {
+          message = e instanceof Error ? e.message : String(e);
+        }
+        expect(message, op).toMatch(
+          /looks like seconds or milliseconds\. Convert it to nanoseconds \(seconds × 1e9, milliseconds × 1e6\); to bound a query by ISO 8601 date-times, use timeDimension\./
+        );
+        expect(message, op).not.toMatch(/pass an ISO 8601 date-time/);
+      }
+      expect(() => parseTimeFilterValue("Timestamp", 1796083200, "eq")).toThrow(
+        /or pass an ISO 8601 date-time such as "2026-12-01T00:00:00\.137Z"/
+      );
+      expect(() =>
+        parseTimeFilterValue("Timestamp", 1.5e14 + 0.5, "lt")
+      ).toThrow(
+        /not a whole number of nanoseconds\. Use a number of nanoseconds since the Unix epoch.*use timeDimension/
+      );
+    });
+
     it("refuses a number that is not a whole number of nanoseconds", () => {
       expect(() => parseTimeFilterValue("Timestamp", 1.5e14 + 0.5)).toThrow(
         /not a whole number of nanoseconds/
@@ -885,6 +911,24 @@ describe("filter values suit the column they are compared to (KOP-235)", () => {
     expect(parseNumericText("1e3")).toBe(1000);
     for (const junk of ["", " 1", "1 ", "kop", "0x10", "nan", "inf", "1e999"]) {
       expect(parseNumericText(junk), JSON.stringify(junk)).toBeUndefined();
+    }
+  });
+
+  it("parseNumericText refuses a long digit run with a bad end without stalling", () => {
+    // `\d+\.?\d*` split the run in every possible place: quadratic time on
+    // a value the request body is free to make a megabyte long.
+    const started = performance.now();
+    expect(parseNumericText("9".repeat(200_000) + "x")).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("parseIntegerText keeps every digit of an integer and nothing else", () => {
+    expect(parseIntegerText("9007199254740993")).toBe(9007199254740993n);
+    expect(parseIntegerText("-5")).toBe(-5n);
+    expect(parseIntegerText("+5")).toBe(5n);
+    expect(parseIntegerText("007")).toBe(7n);
+    for (const other of ["", "1.0", "1e3", ".5", " 1", "kop"]) {
+      expect(parseIntegerText(other), JSON.stringify(other)).toBeUndefined();
     }
   });
 

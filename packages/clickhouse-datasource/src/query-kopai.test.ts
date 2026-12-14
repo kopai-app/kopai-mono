@@ -1052,13 +1052,13 @@ describe("filters on typed columns (clickhouse, KOP-235)", () => {
     });
 
   describe("a time column", () => {
-    it("binds nanoseconds as a DateTime64(9)", () => {
+    it("binds nanoseconds as a DateTime64(9) in UTC", () => {
       const { sql, params } = buildKopaiSql(
         baseTraceRaw([
           { column: "Timestamp", op: "gte", value: 1704067201000000000 },
         ])
       );
-      expect(sql).toMatch(/`Timestamp` >= \{t_\d+:DateTime64\(9\)\}/);
+      expect(sql).toMatch(/`Timestamp` >= \{t_\d+:DateTime64\(9, 'UTC'\)\}/);
       expect(sql).not.toContain("Float64");
       expect(Object.values(params)).toContain("2024-01-01 00:00:01.000000000");
     });
@@ -1069,7 +1069,7 @@ describe("filters on typed columns (clickhouse, KOP-235)", () => {
           { column: "Timestamp", op: "eq", value: "1704067201123456789" },
         ])
       );
-      expect(sql).toMatch(/`Timestamp` = \{t_\d+:DateTime64\(9\)\}/);
+      expect(sql).toMatch(/`Timestamp` = \{t_\d+:DateTime64\(9, 'UTC'\)\}/);
       expect(Object.values(params)).toContain("2024-01-01 00:00:01.123456789");
     });
 
@@ -1082,7 +1082,7 @@ describe("filters on typed columns (clickhouse, KOP-235)", () => {
         const { sql, params } = buildKopaiSql(
           baseTraceRaw([{ column: "Timestamp", op: "neq", value }])
         );
-        expect(sql).toMatch(/`Timestamp` <> \{t_\d+:DateTime64\(9\)\}/);
+        expect(sql).toMatch(/`Timestamp` <> \{t_\d+:DateTime64\(9, 'UTC'\)\}/);
         expect(Object.values(params), value).toContain(
           "2024-01-01 00:00:01.500000000"
         );
@@ -1100,7 +1100,7 @@ describe("filters on typed columns (clickhouse, KOP-235)", () => {
         ])
       );
       expect(sql).toMatch(
-        /`Timestamp` NOT IN \(\{t_\d+:DateTime64\(9\)\}, \{t_\d+:DateTime64\(9\)\}\)/
+        /`Timestamp` NOT IN \(\{t_\d+:DateTime64\(9, 'UTC'\)\}, \{t_\d+:DateTime64\(9, 'UTC'\)\}\)/
       );
       expect(Object.values(params)).toEqual(
         expect.arrayContaining([
@@ -1112,7 +1112,7 @@ describe("filters on typed columns (clickhouse, KOP-235)", () => {
 
     it("covers the metric time columns", () => {
       const { sql } = sumRaw({ column: "StartTimeUnix", op: "gt", value: 0 });
-      expect(sql).toMatch(/`StartTimeUnix` > \{t_\d+:DateTime64\(9\)\}/);
+      expect(sql).toMatch(/`StartTimeUnix` > \{t_\d+:DateTime64\(9, 'UTC'\)\}/);
     });
 
     it("refuses what is not an instant when the validator was skipped", () => {
@@ -1139,14 +1139,48 @@ describe("filters on typed columns (clickhouse, KOP-235)", () => {
       expect(Object.values(params)).not.toContain("1.5");
     });
 
-    it("binds a list of such strings as numbers", () => {
+    it("binds an integer whole, as UInt64 or Int64", () => {
+      // A Float64 would round 2^53 + 1; a String would be parsed into the
+      // column's own type, which refuses "007" and wraps 2^64 round to 0.
+      const cases = [
+        ["9007199254740993", "UInt64", "9007199254740993"],
+        ["007", "UInt64", "7"],
+        ["18446744073709551615", "UInt64", "18446744073709551615"],
+        ["-5", "Int64", "-5"],
+        ["-9223372036854775808", "Int64", "-9223372036854775808"],
+      ] as const;
+      for (const [value, type, bound] of cases) {
+        const { sql, params } = buildKopaiSql(
+          baseTraceRaw([{ column: "Duration", op: "eq", value }])
+        );
+        expect(sql, value).toContain(`\`Duration\` = {n_`);
+        expect(sql, value).toMatch(new RegExp(`\\{n_\\d+:${type}\\}`));
+        expect(Object.values(params), value).toContain(bound);
+      }
+    });
+
+    it("binds an integer no 64-bit type holds as a Float64", () => {
       const { sql, params } = buildKopaiSql(
         baseTraceRaw([
-          { column: "Duration", op: "notIn", values: ["1", "2e3"] },
+          { column: "Duration", op: "neq", value: "18446744073709551616" },
         ])
       );
-      expect(sql).toMatch(/`Duration` NOT IN \{nin_\d+:Array\(Float64\)\}/);
-      expect(Object.values(params)).toContainEqual([1, 2000]);
+      expect(sql).toMatch(/`Duration` <> \{n_\d+:Float64\}/);
+      expect(Object.values(params)).toContain(18446744073709551616);
+    });
+
+    it("gives each string of a list its own typed parameter", () => {
+      const { sql, params } = buildKopaiSql(
+        baseTraceRaw([
+          { column: "Duration", op: "notIn", values: ["1", "2e3", "-4"] },
+        ])
+      );
+      expect(sql).toMatch(
+        /`Duration` NOT IN \(\{n_\d+:UInt64\}, \{n_\d+:Float64\}, \{n_\d+:Int64\}\)/
+      );
+      expect(Object.values(params)).toEqual(
+        expect.arrayContaining(["1", 2000, "-4"])
+      );
     });
 
     it("refuses a string that spells no number when the validator was skipped", () => {

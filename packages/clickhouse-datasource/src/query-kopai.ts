@@ -407,14 +407,33 @@ function aggregationTemporalityCode(value: string): number {
   return kopaiQueryCompiler.parseNumericText(value) ?? -1;
 }
 
-function numberFromText(column: string, value: string): number {
+const U64_MAX_VALUE = (1n << 64n) - 1n;
+const I64_MIN_VALUE = -(1n << 63n);
+
+// A string that spells a number, bound as a parameter of a numeric type. An
+// integer goes as UInt64 or Int64 so that every digit survives (a Float64
+// holds integers exactly only up to 2^53); ClickHouse compares it to a column
+// of any numeric type by value, without the wrap-around or the refusal of
+// leading zeros that parsing a String into the column's own type has.
+function numericTextParam(
+  column: string,
+  value: string,
+  ctx: ParamCtx
+): string {
   const n = kopaiQueryCompiler.parseNumericText(value);
   if (n === undefined) {
     throw new kopaiQueryCompiler.KopaiQueryValidationError(
       `Column "${column}" holds numbers: ${JSON.stringify(value)} is not a number.`
     );
   }
-  return n;
+  const integer = kopaiQueryCompiler.parseIntegerText(value);
+  if (integer !== undefined && integer >= 0n && integer <= U64_MAX_VALUE) {
+    return `{${nextParam(ctx, integer.toString(), "n")}:UInt64}`;
+  }
+  if (integer !== undefined && integer < 0n && integer >= I64_MIN_VALUE) {
+    return `{${nextParam(ctx, integer.toString(), "n")}:Int64}`;
+  }
+  return `{${nextParam(ctx, n, "n")}:Float64}`;
 }
 
 function booleanFromText(column: string, value: string): string {
@@ -427,9 +446,12 @@ function booleanFromText(column: string, value: string): string {
   return b ? "true" : "false";
 }
 
+// The zone is spelled out: ClickHouse reads a zone-less DateTime64 parameter
+// in the server's time zone, and the text sent here is always UTC.
 function timeParam(
   column: string,
   value: string | number | boolean,
+  op: string,
   ctx: ParamCtx
 ): string {
   if (typeof value === "boolean") {
@@ -437,8 +459,8 @@ function timeParam(
       `Column "${column}" is a time and cannot be compared to a boolean.`
     );
   }
-  const ns = kopaiQueryCompiler.parseTimeFilterValue(column, value);
-  return `{${nextParam(ctx, nanosToDateTime64(ns.toString()), "t")}:DateTime64(9)}`;
+  const ns = kopaiQueryCompiler.parseTimeFilterValue(column, value, op);
+  return `{${nextParam(ctx, nanosToDateTime64(ns.toString()), "t")}:DateTime64(9, 'UTC')}`;
 }
 
 /**
@@ -464,10 +486,10 @@ function compileTypedColumnFilter(
       case "gte":
       case "lt":
       case "lte":
-        return `${col.sql} ${kopaiQueryCompiler.NUMBER_COMPARATOR_SQL[f.op]} ${timeParam(column, f.value, ctx)}`;
+        return `${col.sql} ${kopaiQueryCompiler.NUMBER_COMPARATOR_SQL[f.op]} ${timeParam(column, f.value, f.op, ctx)}`;
       case "in":
       case "notIn": {
-        const list = f.values.map((v) => timeParam(column, v, ctx));
+        const list = f.values.map((v) => timeParam(column, v, f.op, ctx));
         return `${col.sql} ${f.op === "notIn" ? "NOT " : ""}IN (${list.join(", ")})`;
       }
       default:
@@ -508,18 +530,20 @@ function compileTypedColumnFilter(
 
   if (kind === "number") {
     if ((f.op === "eq" || f.op === "neq") && typeof f.value === "string") {
-      const p = nextParam(ctx, numberFromText(column, f.value), "n");
-      return `${col.sql} ${kopaiQueryCompiler.NUMBER_COMPARATOR_SQL[f.op]} {${p}:Float64}`;
+      return `${col.sql} ${kopaiQueryCompiler.NUMBER_COMPARATOR_SQL[f.op]} ${numericTextParam(column, f.value, ctx)}`;
     }
     if (
       (f.op === "in" || f.op === "notIn") &&
       typeof f.values[0] === "string"
     ) {
-      const numbers = f.values.map((v) =>
-        typeof v === "string" ? numberFromText(column, v) : v
+      // One parameter per value, each of the type that holds it exactly.
+      // ClickHouse drops from the set a value the column's type cannot hold.
+      const list = f.values.map((v) =>
+        typeof v === "string"
+          ? numericTextParam(column, v, ctx)
+          : `{${nextParam(ctx, v, "n")}:Float64}`
       );
-      const p = nextParam(ctx, numbers, "nin");
-      return `${col.sql} ${f.op === "notIn" ? "NOT " : ""}IN {${p}:Array(Float64)}`;
+      return `${col.sql} ${f.op === "notIn" ? "NOT " : ""}IN (${list.join(", ")})`;
     }
     return null;
   }

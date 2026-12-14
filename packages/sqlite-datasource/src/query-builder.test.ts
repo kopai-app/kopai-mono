@@ -224,6 +224,49 @@ describe("compileFilter (sqlite)", () => {
 // Mixes:  eq (string), gt (number), contains, isNull, in, attr-ref eq
 // ---------------------------------------------------------------------------
 
+describe("filters on typed columns (sqlite, KOP-235)", () => {
+  it("binds a time value as integer nanoseconds", () => {
+    for (const value of [
+      "2024-01-01T00:00:01.5Z",
+      "2024-01-01T01:00:01.5+01:00",
+      "1704067201500000000",
+    ]) {
+      const { sql, params } = buildKopaiSql(
+        baseTraceRaw([{ column: "Timestamp", op: "eq", value }])
+      );
+      expect(sql, value).toContain('"Timestamp" = ?');
+      expect(params, value).toContain(1704067201500000000n);
+    }
+  });
+
+  it("binds an integer string whole and other numeric strings as numbers", () => {
+    const bound = (value: string) =>
+      buildKopaiSql(baseTraceRaw([{ column: "Duration", op: "eq", value }]))
+        .params;
+    // A JavaScript number would round 2^53 + 1 before SQLite compared it.
+    expect(bound("9007199254740993")).toContain(9007199254740993n);
+    expect(bound("-5")).toContain(-5n);
+    expect(bound("1.5")).toContain(1.5);
+    expect(bound("1e3")).toContain(1000);
+    // Past INTEGER's 64 bits: no stored integer equals it.
+    expect(bound("18446744073709551616")).toContain(18446744073709551616);
+  });
+
+  it("binds each value of a list the same way", () => {
+    const { sql, params } = buildKopaiSql(
+      baseTraceRaw([
+        {
+          column: "Duration",
+          op: "notIn",
+          values: ["9007199254740993", "1.5"],
+        },
+      ])
+    );
+    expect(sql).toContain('"Duration" NOT IN (?, ?)');
+    expect(params).toEqual(expect.arrayContaining([9007199254740993n, 1.5]));
+  });
+});
+
 describe("compileFilter (sqlite) — nested AND/OR matrix", () => {
   const matrixFilter: kopaiQuery.TraceRawQuery["filters"] = [
     {
