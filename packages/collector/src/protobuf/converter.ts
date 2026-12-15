@@ -487,12 +487,14 @@ export function encodeTracesResponse(response: {
   rejectedSpans?: string;
   errorMessage?: string;
 }): Uint8Array {
-  const msg = create(ExportTraceServiceResponseSchema, {
-    partialSuccess: {
-      rejectedSpans: stringToBigint(response.rejectedSpans),
-      errorMessage: response.errorMessage ?? "",
-    },
-  });
+  const rejectedSpans = stringToBigint(response.rejectedSpans);
+  const errorMessage = response.errorMessage ?? "";
+  const msg = create(
+    ExportTraceServiceResponseSchema,
+    rejectedSpans > 0n || errorMessage
+      ? { partialSuccess: { rejectedSpans, errorMessage } }
+      : {}
+  );
   return toBinary(ExportTraceServiceResponseSchema, msg);
 }
 
@@ -500,12 +502,14 @@ export function encodeMetricsResponse(response: {
   rejectedDataPoints?: string;
   errorMessage?: string;
 }): Uint8Array {
-  const msg = create(ExportMetricsServiceResponseSchema, {
-    partialSuccess: {
-      rejectedDataPoints: stringToBigint(response.rejectedDataPoints),
-      errorMessage: response.errorMessage ?? "",
-    },
-  });
+  const rejectedDataPoints = stringToBigint(response.rejectedDataPoints);
+  const errorMessage = response.errorMessage ?? "";
+  const msg = create(
+    ExportMetricsServiceResponseSchema,
+    rejectedDataPoints > 0n || errorMessage
+      ? { partialSuccess: { rejectedDataPoints, errorMessage } }
+      : {}
+  );
   return toBinary(ExportMetricsServiceResponseSchema, msg);
 }
 
@@ -513,12 +517,14 @@ export function encodeLogsResponse(response: {
   rejectedLogRecords?: string;
   errorMessage?: string;
 }): Uint8Array {
-  const msg = create(ExportLogsServiceResponseSchema, {
-    partialSuccess: {
-      rejectedLogRecords: stringToBigint(response.rejectedLogRecords),
-      errorMessage: response.errorMessage ?? "",
-    },
-  });
+  const rejectedLogRecords = stringToBigint(response.rejectedLogRecords);
+  const errorMessage = response.errorMessage ?? "";
+  const msg = create(
+    ExportLogsServiceResponseSchema,
+    rejectedLogRecords > 0n || errorMessage
+      ? { partialSuccess: { rejectedLogRecords, errorMessage } }
+      : {}
+  );
   return toBinary(ExportLogsServiceResponseSchema, msg);
 }
 

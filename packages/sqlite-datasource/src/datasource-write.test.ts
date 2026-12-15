@@ -129,9 +129,7 @@ describe("OptimizedDatasource", () => {
 
       const result = await ds.writeMetrics(metricsData);
 
-      expect(result).toEqual({
-        rejectedDataPoints: "",
-      });
+      expect(result).toEqual({});
 
       const stmt = testConnection.prepare("SELECT * FROM otel_metrics_gauge");
       stmt.setReadBigInts(true);
@@ -591,7 +589,7 @@ describe("OptimizedDatasource", () => {
 
       const result = await ds.writeTraces(tracesData);
 
-      expect(result).toEqual({ rejectedSpans: "" });
+      expect(result).toEqual({});
 
       const tracesStmt = testConnection.prepare("SELECT * FROM otel_traces");
       tracesStmt.setReadBigInts(true);
@@ -823,7 +821,7 @@ describe("OptimizedDatasource", () => {
 
       const result = await ds.writeLogs(logsData);
 
-      expect(result).toEqual({ rejectedLogRecords: "" });
+      expect(result).toEqual({});
 
       const logsStmt = testConnection.prepare("SELECT * FROM otel_logs");
       logsStmt.setReadBigInts(true);
@@ -871,7 +869,7 @@ describe("OptimizedDatasource", () => {
 
       const result = await ds.writeLogs(logsData);
 
-      expect(result).toEqual({ rejectedLogRecords: "" });
+      expect(result).toEqual({});
 
       const logsStmt = testConnection.prepare("SELECT * FROM otel_logs");
       logsStmt.setReadBigInts(true);

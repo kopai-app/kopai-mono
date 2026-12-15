@@ -188,7 +188,7 @@ export class DbDatasource implements datasource.TelemetryDatasource {
       throw error;
     }
 
-    return { rejectedDataPoints: "" };
+    return {};
   }
 
   async writeTraces(
@@ -268,7 +268,7 @@ export class DbDatasource implements datasource.TelemetryDatasource {
       throw error;
     }
 
-    return { rejectedSpans: "" };
+    return {};
   }
 
   async writeLogs(
@@ -313,7 +313,7 @@ export class DbDatasource implements datasource.TelemetryDatasource {
       throw error;
     }
 
-    return { rejectedLogRecords: "" };
+    return {};
   }
 
   async getTraces(requestFilter: dataFilterSchemas.TracesDataFilter): Promise<{

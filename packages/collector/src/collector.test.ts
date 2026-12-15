@@ -242,12 +242,7 @@ describe("collectorRoutes", () => {
       });
 
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({
-        partialSuccess: {
-          rejectedDataPoints: undefined,
-          errorMessage: undefined,
-        },
-      });
+      expect(response.json()).toEqual({});
 
       expect(writeMetricsSpy).toHaveBeenCalledWith(metricsPayload);
     });
@@ -448,12 +443,7 @@ describe("collectorRoutes", () => {
       });
 
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({
-        partialSuccess: {
-          rejectedSpans: undefined,
-          errorMessage: undefined,
-        },
-      });
+      expect(response.json()).toEqual({});
 
       expect(writeTracesSpy).toHaveBeenCalledWith(tracesPayload);
     });
@@ -847,12 +837,7 @@ describe("collectorRoutes", () => {
       });
 
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({
-        partialSuccess: {
-          rejectedLogRecords: undefined,
-          errorMessage: undefined,
-        },
-      });
+      expect(response.json()).toEqual({});
 
       expect(writeLogsSpy).toHaveBeenCalledWith(logsPayload);
     });
